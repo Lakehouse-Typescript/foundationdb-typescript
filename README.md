@@ -1,0 +1,90 @@
+# FoundationDB TypeScript
+
+Update related keys in one transaction, scan them in byte order, and watch for changes. Use a private in-memory database, reopen a local file across processes, or connect to a FoundationDB cluster through the same async TypeScript API.
+
+Node.js 22.15+ · [Features](FEATURES.md) · [Guide](GUIDE.md) · [Transfer example](examples/transfers.mjs)
+
+## Quick start
+
+From the project root, build the package and run the example.
+
+```sh
+npm ci
+npm run build
+node examples/transfers.mjs
+```
+
+Two requests submit the same payment. A receipt keyed by payment ID makes the transfer apply once.
+
+```text
+Ada 70
+Ben 30
+pay-42 moved 30 from Ada to Ben
+```
+
+To use the local build in another project, run `npm pack` here and install the resulting archive with `npm install /path/to/foundationdb-typescript-0.1.0.tgz`.
+
+## Reserve inventory
+
+Save this as `inventory.mjs` in the project root and run `node inventory.mjs`. The stock update and reservation commit together. A concurrent change to the stock triggers a fresh attempt.
+
+```js
+import { open, Subspace, int64, readInt64 } from "foundationdb-typescript";
+
+const db = open();
+try {
+  const stock = new Subspace(["stock"]);
+  const orders = new Subspace(["orders"]);
+  const item = stock.pack(["tea"]);
+  await db.set(item, int64(5));
+
+  const remaining = await db.transact(async tx => {
+    const available = readInt64(await tx.get(item));
+    if (available < 2n) throw new Error("Insufficient stock");
+    tx.add(item, -2);
+    tx.set(orders.pack(["tea", 42]), int64(2));
+    return available - 2n;
+  });
+  console.log(remaining); // 3n
+} finally {
+  db.close();
+}
+```
+
+## Keep data on disk
+
+Use `open({ path: "shop.sqlite" })` in Node.js or open the same file from the command line. These commands write two records atomically and print them in ascending key order.
+
+```sh
+echo '[["set","order/2","Paris"],["set","order/1","Oslo"]]' | node dist/cli.js --db shop.sqlite batch
+node dist/cli.js --db shop.sqlite scan order/
+```
+
+```json
+{"key":"order/1","value":"Oslo"}
+{"key":"order/2","value":"Paris"}
+```
+
+The embedded engine implements multiversion reads, optimistic conflict checking, atomic mutations and watches in TypeScript. Node's built-in SQLite provides local storage and crash recovery. Each file belongs to this package's embedded format.
+
+## Connect to FoundationDB
+
+Install the [FoundationDB C client](https://apple.github.io/foundationdb/downloads.html) for your cluster and the optional Node binding with `npm install foundationdb`. The cluster client loads the binding when you call `openCluster`.
+
+```js
+import { openCluster } from "foundationdb-typescript";
+
+const db = openCluster({ clusterFile: "/etc/foundationdb/fdb.cluster" });
+try {
+  const rows = await db.getPrefix("order/", { limit: 10 });
+  for (const { key, value } of rows) console.log(key, value);
+} finally {
+  db.close();
+}
+```
+
+The [guide](GUIDE.md) covers deployment choices, binary encodings, directory management, commit versions, retries and watch lifetimes.
+
+## Development
+
+Run `npm test` for the local suite, `npm run typecheck` for strict types, and `npm run lint` for formatting. `npm run test:package` installs the archive in a fresh project and checks the declarations, example and CLI. The [cluster suite](GUIDE.md#run-the-cluster-suite) runs separately on a private loopback server.

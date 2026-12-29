@@ -1,0 +1,136 @@
+#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { parseArgs } from "node:util";
+import { bytes, integer, prefixRange } from "./bytes.js";
+import { openCluster } from "./cluster.js";
+import { open, type Transaction } from "./database.js";
+import { FDBError } from "./errors.js";
+
+const help = `Usage: foundationdb-ts (--db FILE | --cluster FILE) [options] COMMAND
+
+  get KEY                       Print a JSON string or null
+  set KEY VALUE                 Write a value
+  clear KEY                     Delete one key
+  clear-range BEGIN END         Delete a half-open range
+  add KEY INTEGER               Add a signed 64-bit integer
+  scan [PREFIX]                 Print matching rows as JSON Lines
+  range BEGIN END               Print rows in a half-open range
+  batch                         Commit a JSON array of writes from stdin
+
+Options:
+  --hex                         Read and print keys and values in hex
+  --limit N                     Limit scan or range rows
+  --reverse                     Scan in descending key order
+  --help                        Print this help
+
+Example:
+  echo '[["set","city","Oslo"],["add","visits","1"]]' | foundationdb-ts --db shop.sqlite batch`;
+
+function mainArgs() {
+  return parseArgs({
+    allowPositionals: true,
+    options: {
+      db: { type: "string" },
+      cluster: { type: "string" },
+      hex: { type: "boolean" },
+      limit: { type: "string" },
+      reverse: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
+}
+async function main(): Promise<void> {
+  const { values: flags, positionals } = mainArgs();
+  if (flags.help || !positionals.length) {
+    console.log(help);
+    return;
+  }
+  if (
+    (flags.db === undefined) === (flags.cluster === undefined) ||
+    flags.cluster === ""
+  )
+    throw new Error("Choose one of --db FILE or --cluster FILE");
+  const [command, ...args] = positionals;
+  const limit = integer("limit", Number(flags.limit ?? 0));
+  if (
+    command !== "scan" &&
+    command !== "range" &&
+    (flags.limit !== undefined || flags.reverse)
+  )
+    throw new Error("--limit and --reverse apply to scan and range");
+  function decode(value: string): Buffer {
+    if (!flags.hex) return bytes(value);
+    if (!/^(?:[0-9a-f]{2})*$/i.test(value))
+      throw new TypeError("Expected hexadecimal byte pairs");
+    return Buffer.from(value, "hex");
+  }
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  function encode(value: Buffer): string {
+    if (flags.hex) return value.toString("hex");
+    try {
+      return utf8.decode(value);
+    } catch {
+      throw new Error("Use --hex to print binary data");
+    }
+  }
+
+  function write(tx: Transaction, row: unknown): void {
+    if (!Array.isArray(row) || !row.every((field) => typeof field === "string"))
+      throw new TypeError("Each operation must be an array of strings");
+    const [op, key = "", value = ""] = row;
+    if (op === "set" && row.length === 3) tx.set(decode(key), decode(value));
+    else if (op === "clear" && row.length === 2) tx.clear(decode(key));
+    else if (op === "clear-range" && row.length === 3)
+      tx.clearRange(decode(key), decode(value));
+    else if (op === "add" && row.length === 3 && /^-?\d+$/.test(value))
+      tx.add(decode(key), BigInt(value));
+    else throw new Error("Invalid write command or arguments. See --help");
+  }
+  const db =
+    flags.cluster !== undefined
+      ? openCluster({ clusterFile: flags.cluster })
+      : open({ path: flags.db! });
+  try {
+    if (command === "get" && args.length === 1) {
+      const value = await db.get(decode(args[0]!));
+      console.log(JSON.stringify(value ? encode(value) : null));
+    } else if (
+      (command === "scan" && args.length <= 1) ||
+      (command === "range" && args.length === 2)
+    ) {
+      const [begin, end] =
+        command === "scan"
+          ? prefix(decode(args[0] ?? ""))
+          : [decode(args[0]!), decode(args[1]!)];
+      for await (const row of db.scan(begin, end, {
+        reverse: !!flags.reverse,
+        limit,
+      })) {
+        console.log(
+          JSON.stringify({ key: encode(row.key), value: encode(row.value) }),
+        );
+      }
+    } else if (command === "batch" && !args.length) {
+      const rows: unknown = JSON.parse(readFileSync(0, "utf8"));
+      if (!Array.isArray(rows))
+        throw new TypeError("Expected an array of write operations");
+      await db.transact((tx) => {
+        for (const row of rows) write(tx, row);
+      });
+    } else await db.transact((tx) => write(tx, positionals));
+  } finally {
+    db.close();
+  }
+}
+function prefix(value: Buffer): [Buffer, Buffer] {
+  const { begin, end } = prefixRange(value);
+  return [begin, end];
+}
+
+main().catch((error) => {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(
+    error instanceof FDBError ? `FDB ${error.code}: ${message}` : message,
+  );
+  process.exitCode = 1;
+});

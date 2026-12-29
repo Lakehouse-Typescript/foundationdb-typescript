@@ -1,0 +1,64 @@
+{
+  "name": "foundationdb-typescript",
+  "version": "0.1.0",
+  "description": "Ordered transactional key-value storage for Node.js, embedded or connected to FoundationDB.",
+  "type": "module",
+  "keywords": [
+    "foundationdb",
+    "typescript",
+    "mvcc",
+    "transactions",
+    "key-value",
+    "embedded"
+  ],
+  "engines": {
+    "node": ">=22.15"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./tuple": {
+      "types": "./dist/tuple.d.ts",
+      "default": "./dist/tuple.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "foundationdb-ts": "./dist/cli.js",
+    "foundationdb-typescript": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
+    "examples"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:cluster": "npm run build && node scripts/cluster.mjs",
+    "test:package": "npm run build && node scripts/package.mjs",
+    "format": "prettier --write src test examples scripts package.json tsconfig.json",
+    "lint": "prettier --check src test examples scripts package.json tsconfig.json",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "foundationdb": ">=2"
+  },
+  "peerDependenciesMeta": {
+    "foundationdb": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": ">=22",
+    "prettier": ">=3",
+    "typescript": ">=5.9"
+  }
+}
