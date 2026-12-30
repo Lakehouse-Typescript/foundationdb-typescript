@@ -62,6 +62,53 @@ test("reads separated by prior writes exclude only independent intervals", async
   await assert.rejects(tx.commit(), { code: 1020 });
 });
 
+test("paged range merges track inserts, clears and atomics between pages in either direction", async (t) => {
+  const db = database(t);
+  await db.transact((tx) => {
+    for (const key of ["a", "c", "e", "h"]) tx.set(key, int64(1));
+  });
+  for (const reverse of [false, true]) {
+    const tx = db.createTransaction();
+    tx.set("f", int64(5));
+    tx.set("b", int64(2));
+    tx.set("d", int64(4));
+    tx.set("z", int64(7));
+    const scan = tx.scan("b", "h", { reverse, batchSize: 1 });
+    const first = (await scan.next()).value;
+    assert.equal(first.key.toString(), reverse ? "f" : "b");
+    first.key.fill(0);
+    tx.set("d", int64(9));
+    tx.add("d", 1);
+    tx.clearRange("c", "d");
+    tx.clear("e");
+    tx.set("c\0", int64(3));
+    const rows = [];
+    for await (const { key, value } of scan)
+      rows.push([key.toString(), readInt64(value)]);
+    assert.deepEqual(
+      rows,
+      reverse
+        ? [
+            ["d", 10n],
+            ["c\0", 3n],
+            ["b", 2n],
+          ]
+        : [
+            ["c\0", 3n],
+            ["d", 10n],
+            ["f", 5n],
+          ],
+    );
+    tx.clearRange("b", "g");
+    assert.deepEqual(await tx.getRange("b", "g", { reverse }), []);
+    tx.add("c", -1);
+    assert.deepEqual(await tx.snapshot.getRange("b", "g", { reverse }), [
+      { key: Buffer.from("c"), value: int64(-1) },
+    ]);
+    tx.cancel();
+  }
+});
+
 test("past and future reads are bounded, including deleted and restored keys", async (t) => {
   const db = database(t, { historyVersions: 2 });
   await db.set("k", "v1");

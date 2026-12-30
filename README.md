@@ -51,6 +51,35 @@ try {
 }
 ```
 
+## Resume an ordered feed
+
+Give each partition a dedicated checkpoint key and each record a stable position starting at zero. `applyPage` commits the new position together with the writes. On replay, the callback receives just the unseen suffix. A gap raises `PageGapError` with the expected and received positions.
+
+```ts
+import { applyPage, open, pack, Subspace } from "foundationdb-typescript";
+
+const db = open({ path: "stock.sqlite" });
+const stock = new Subspace(["stock"]);
+const checkpoint = pack(["next", "warehouse-1"]);
+try {
+  const rows = [{ sku: 1n, qty: 4 }, { sku: 9007199254740993n, qty: 2 }];
+  const result = await applyPage(db, { checkpoint, start: 0n, rows }, (tx, suffix) => {
+    for (const row of suffix) tx.set(stock.pack([row.sku]), pack([row.qty]));
+  });
+  console.log(result.next); // 2n
+  for (const { key } of await db.getPrefix(stock.prefix)) {
+    const [sku] = stock.unpack(key, { integers: "bigint" });
+    console.log(sku); // 1n, then 9007199254740993n
+  }
+} finally {
+  db.close();
+}
+```
+
+Use immutable rows for retries and keep callback effects in the transaction. Acknowledge the source after the promise resolves. The checkpoint stores the next position as a signed 64-bit integer, encoded with `int64`. The result's `applied` count describes the final successful attempt. A replay of a completed page returns zero.
+
+Both `unpack` and `Subspace.unpack` accept `{ integers: "bigint" }` for uniform integer types, including nested tuples. The default `"auto"` mode uses numbers for safe integers and bigints for larger magnitudes.
+
 ## Keep data on disk
 
 Use `open({ path: "shop.sqlite" })` in Node.js or open the same file from the command line. These commands write two records atomically and print them in ascending key order.

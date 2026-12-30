@@ -225,8 +225,61 @@ export function packWithVersionstamp(tuple: Tuple, prefix: Bytes = ""): Buffer {
   return encode(tuple, prefix, true);
 }
 
-export function unpack(input: Uint8Array): TupleItem[] {
-  const data = bytes(input);
+export interface UnpackOptions {
+  /** "auto" returns a number for safe integers. "bigint" keeps every integer exact and uniform. */
+  readonly integers?: "auto" | "bigint";
+}
+
+function decodeInteger(
+  data: Buffer,
+  index: number,
+  length: number,
+  negative: boolean,
+  mode: "auto" | "bigint",
+): number | bigint {
+  // Fixed-width reads cover the common signed 64-bit key path.
+  if (length <= 6) {
+    const raw = length ? data.readUIntBE(index, length) : 0;
+    const value = negative ? raw - (2 ** (8 * length) - 1) : raw;
+    return mode === "bigint" ? BigInt(value) : value;
+  }
+  let value: bigint;
+  if (length === 8) {
+    const raw = data.readBigUInt64BE(index);
+    value = negative ? raw - 0xffff_ffff_ffff_ffffn : raw;
+  } else if (length === 7) {
+    const raw =
+      (BigInt(data.readUIntBE(index, 6)) << 8n) | BigInt(data[index + 6]!);
+    value = negative ? raw - 0xff_ffff_ffff_ffffn : raw;
+  } else {
+    const mask = negative ? 255 : 0;
+    value = 0n;
+    for (let i = 0; i < length; i++) {
+      value = (value << 8n) | BigInt(data[index + i]! ^ mask);
+    }
+    if (negative) {
+      value = -value;
+    }
+  }
+  if (mode === "bigint") {
+    return value;
+  }
+  const num = Number(value);
+  return Number.isSafeInteger(num) ? num : value;
+}
+
+export function unpack(input: Uint8Array): TupleItem[];
+export function unpack(input: Uint8Array, options?: UnpackOptions): TupleItem[];
+export function unpack(
+  input: Uint8Array,
+  options: UnpackOptions = {},
+): TupleItem[] {
+  const mode = options.integers ?? "auto";
+  if (mode !== "auto" && mode !== "bigint") {
+    throw new TypeError('Expected integers to be "auto" or "bigint"');
+  }
+  // Visit the input synchronously. Each returned byte string owns its bytes.
+  const data = Buffer.isBuffer(input) ? input : bytes(input);
   let index = 0;
   function take(n: number): Buffer {
     if (index + n > data.length)
@@ -234,6 +287,29 @@ export function unpack(input: Uint8Array): TupleItem[] {
     const buf = data.subarray(index, index + n);
     index += n;
     return buf;
+  }
+  function readString(): Buffer {
+    let end = data.indexOf(0, index);
+    if (end < 0) {
+      throw new RangeError("Unterminated tuple string");
+    }
+    if (data[end + 1] !== 255) {
+      const value = data.subarray(index, end);
+      index = end + 1;
+      return value;
+    }
+    const parts: Buffer[] = [];
+    while (data[end + 1] === 255) {
+      parts.push(data.subarray(index, end + 1));
+      index = end + 2;
+      end = data.indexOf(0, index);
+      if (end < 0) {
+        throw new RangeError("Unterminated tuple string");
+      }
+    }
+    parts.push(data.subarray(index, end));
+    index = end + 1;
+    return Buffer.concat(parts);
   }
   function read(depth: number): TupleItem[] {
     if (depth > MAX_DEPTH)
@@ -248,17 +324,8 @@ export function unpack(input: Uint8Array): TupleItem[] {
         }
         result.push(null);
       } else if (type === 1 || type === 2) {
-        const parts: Buffer[] = [];
-        while (true) {
-          const end = data.indexOf(0, index);
-          if (end < 0) throw new RangeError("Unterminated tuple string");
-          const escaped = data[end + 1] === 255;
-          parts.push(data.subarray(index, end + Number(escaped)));
-          index = end + 1 + Number(escaped);
-          if (!escaped) break;
-        }
-        const value = Buffer.concat(parts);
-        result.push(type === 1 ? value : decoder.decode(value));
+        const value = readString();
+        result.push(type === 1 ? Buffer.from(value) : decoder.decode(value));
       } else if (type === 5) result.push(read(depth + 1));
       else if (type >= 0x0b && type <= 0x1d) {
         const negative = type < 0x14;
@@ -269,15 +336,15 @@ export function unpack(input: Uint8Array): TupleItem[] {
           if (length < 8)
             throw new RangeError("Invalid extended integer length");
         }
-        let value = 0n;
-        for (const b of take(length)) value = (value << 8n) | BigInt(b ^ mask);
-        if (negative) value = -value;
-        const num = Number(value);
-        result.push(Number.isSafeInteger(num) ? num : value);
+        if (index + length > data.length) {
+          throw new RangeError(`Truncated tuple at byte ${index}`);
+        }
+        result.push(decodeInteger(data, index, length, negative, mode));
+        index += length;
       } else if (type === 0x20)
-        result.push(new Float32(adjustFloat(take(4), false)));
+        result.push(new Float32(adjustFloat(Buffer.from(take(4)), false)));
       else if (type === 0x21) {
-        const value = new Float64(adjustFloat(take(8), false));
+        const value = new Float64(adjustFloat(Buffer.from(take(8)), false));
         result.push(
           Number.isInteger(value.value) || Number.isNaN(value.value)
             ? value
@@ -330,10 +397,14 @@ export class Subspace {
     const prefix = this.prefix;
     return prefix.equals(key.subarray(0, prefix.length));
   }
-  unpack(key: Uint8Array): TupleItem[] {
-    if (!this.contains(key))
+  unpack(key: Uint8Array): TupleItem[];
+  unpack(key: Uint8Array, options?: UnpackOptions): TupleItem[];
+  unpack(key: Uint8Array, options?: UnpackOptions): TupleItem[] {
+    const prefix = this.prefix;
+    if (!prefix.equals(key.subarray(0, prefix.length))) {
       throw new RangeError("Key lies outside this subspace");
-    return unpack(key.subarray(this.prefix.length));
+    }
+    return unpack(key.subarray(prefix.length), options);
   }
   range(tuple: Tuple = []): KeyRange {
     return range(tuple, this.prefix);

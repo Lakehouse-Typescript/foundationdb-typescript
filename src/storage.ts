@@ -32,18 +32,47 @@ const SCHEMA = `
   PRAGMA application_id = ${FORMAT};
   PRAGMA user_version = 1;`;
 
-function storageError(error: unknown): never {
+function sqliteCode(error: unknown): number | undefined {
   if (
     error instanceof Error &&
     "errcode" in error &&
-    typeof error.errcode === "number" &&
-    [5, 6].includes(error.errcode & 255)
+    typeof error.errcode === "number"
   ) {
+    return error.errcode & 255;
+  }
+  return undefined;
+}
+
+function storageError(error: unknown): never {
+  const code = sqliteCode(error);
+  if (code === 5 || code === 6) {
     throw new FDBError(ErrorCode.notCommitted, "Database file is busy", {
       cause: error,
     });
   }
   throw error;
+}
+
+const OPEN_TIMEOUT_MS = 1000;
+
+function enableWal(db: DatabaseSync): void {
+  // Two first openers can both hold read locks when switching to WAL.
+  // SQLite can return SQLITE_BUSY immediately on a lock upgrade. Release
+  // the statement and let the competing switch finish before retrying.
+  const deadline = performance.now() + OPEN_TIMEOUT_MS;
+  let pause: Int32Array | undefined;
+  for (let delay = 1; ; delay = Math.min(delay * 2, 16)) {
+    try {
+      db.exec("PRAGMA journal_mode=WAL");
+      return;
+    } catch (error) {
+      if (sqliteCode(error) !== 5 || performance.now() >= deadline) {
+        throw error;
+      }
+      pause ??= new Int32Array(new SharedArrayBuffer(4));
+      Atomics.wait(pause, 0, 0, delay);
+    }
+  }
 }
 
 export class Storage {
@@ -64,23 +93,24 @@ export class Storage {
     );
     this.#db = new DatabaseSync(path);
     try {
-      this.#db.exec("PRAGMA busy_timeout=1000");
-      this.#run(true, () => {
+      this.#db.exec(`PRAGMA busy_timeout=${OPEN_TIMEOUT_MS}`);
+      const initialized = () => {
         const app = this.#sql("PRAGMA application_id").get()!.application_id;
         if (
           app === 0n &&
           !this.#sql("SELECT 1 FROM sqlite_master LIMIT 1").get()
         ) {
-          this.#db.exec(SCHEMA);
-          this.#sql("INSERT INTO state VALUES (1, 1, 1, ?)").run(history);
-        } else if (
+          return false;
+        }
+        if (
           app !== BigInt(FORMAT) ||
           this.#sql("PRAGMA user_version").get()!.user_version !== 1n
         ) {
           throw new Error(
             "Expected a foundationdb-typescript database with format version 1",
           );
-        } else if (
+        }
+        if (
           options.historyVersions !== undefined &&
           this.#state().retention !== BigInt(history)
         ) {
@@ -88,10 +118,21 @@ export class Storage {
             "historyVersions differs from the database creation setting",
           );
         }
-      });
-      this.#db.exec(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=20",
-      );
+        return true;
+      };
+      // Existing WAL databases can open during a write. Recheck an empty
+      // database under the writer lock in case another opener created it.
+      if (path === ":memory:" || !this.#run(false, initialized)) {
+        this.#run(true, () => {
+          if (initialized()) {
+            return;
+          }
+          this.#db.exec(SCHEMA);
+          this.#sql("INSERT INTO state VALUES (1, 1, 1, ?)").run(history);
+        });
+      }
+      enableWal(this.#db);
+      this.#db.exec("PRAGMA synchronous=FULL; PRAGMA busy_timeout=20");
     } catch (error) {
       this.#db.close();
       storageError(error);

@@ -9,6 +9,12 @@ export {
   type TransactionOptions,
   type TransactionResult,
 } from "./database.js";
+export {
+  applyPage,
+  PageGapError,
+  type InputPage,
+  type PageResult,
+} from "./checkpoint.js";
 export { openCluster, type ClusterOptions } from "./cluster.js";
 export type { OpenOptions } from "./storage.js";
 export type { CommitResult, Watch } from "./driver.js";

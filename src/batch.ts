@@ -12,6 +12,17 @@ import { contains, Ranges } from "./ranges.js";
 type Point = Exclude<Mutation, { type: "clearRange" }>;
 type Chain = { key: Buffer; operations: Point[] };
 
+function lowerBound(keys: readonly Buffer[], bound: Buffer): number {
+  let lo = 0,
+    hi = keys.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (keys[mid]!.compare(bound) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /** Keep reads cheap while retaining dependent atomic operations for commit-time evaluation. */
 export class Batch {
   readonly points = new Map<string, Chain>();
@@ -19,6 +30,7 @@ export class Batch {
   readonly independent = new Ranges();
   readonly unreadable = new Ranges();
   readonly log: Mutation[] = [];
+  #ordered: Buffer[] | undefined;
 
   put(m: Mutation, readVersion?: bigint): void {
     this.log.push(m);
@@ -34,10 +46,14 @@ export class Batch {
       this.clears.add(range);
       this.independent.add(range);
       for (const [id, point] of this.points)
-        if (contains(range, point.key)) this.points.delete(id);
+        if (contains(range, point.key)) {
+          this.points.delete(id);
+          this.#ordered = undefined;
+        }
       return;
     }
     const id = m.key.toString("hex");
+    if (this.#ordered && !this.points.has(id)) this.#ordered = undefined;
     if (
       m.type === "set" ||
       m.type === "clear" ||
@@ -111,28 +127,31 @@ export class Batch {
     range: KeyRange,
     reverse: boolean,
   ): Iterable<KeyValue> {
-    const pending = Array.from(this.points.values(), (p) => p.key).filter(
-      (key) => contains(range, key),
-    );
-    pending.sort(Buffer.compare);
-    if (reverse) pending.reverse();
-    let i = 0;
+    // Each page seeks into the same key order. Values still come from live
+    // mutation chains, including updates between pages of a scan.
+    const pending = (this.#ordered ??= Array.from(
+      this.points.values(),
+      (p) => p.key,
+    ).sort(Buffer.compare));
+    const first = lowerBound(pending, range.begin);
+    const end = lowerBound(pending, range.end);
     const direction = reverse ? -1 : 1;
+    let i = reverse ? end - 1 : first;
+    const stop = reverse ? first - 1 : end;
     for (const row of source) {
-      while (
-        i < pending.length &&
-        pending[i]!.compare(row.key) * direction < 0
-      ) {
-        const key = pending[i++]!;
+      while (i !== stop && pending[i]!.compare(row.key) * direction < 0) {
+        const key = pending[i]!;
+        i += direction;
         const value = this.value(key, undefined);
         if (value !== undefined) yield { key, value };
       }
-      if (pending[i]?.equals(row.key)) i++;
+      if (i !== stop && pending[i]!.equals(row.key)) i += direction;
       const value = this.value(row.key, row.value);
       if (value !== undefined) yield { key: row.key, value };
     }
-    while (i < pending.length) {
-      const key = pending[i++]!;
+    while (i !== stop) {
+      const key = pending[i]!;
+      i += direction;
       const value = this.value(key, undefined);
       if (value !== undefined) yield { key, value };
     }

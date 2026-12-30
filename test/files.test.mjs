@@ -136,6 +136,72 @@ test(
   },
 );
 
+test("a reader reopens the committed snapshot while another handle holds the write lock", async (t) => {
+  const path = temporary(t);
+  const initial = open({ path, historyVersions: 3 });
+  try {
+    await initial.set("stock", "original");
+  } finally {
+    initial.close();
+  }
+  const writer = new DatabaseSync(path);
+  try {
+    writer.exec("BEGIN IMMEDIATE; PRAGMA user_version=2");
+    const reader = open({ path, historyVersions: 3 });
+    try {
+      assert.equal(String(await reader.get("stock")), "original");
+      assert.throws(
+        () => open({ path, historyVersions: 4 }),
+        /historyVersions/,
+      );
+      writer.exec("ROLLBACK");
+      await reader.set("stock", "restocked");
+      assert.equal(String(await reader.get("stock")), "restocked");
+    } finally {
+      reader.close();
+    }
+  } finally {
+    writer.close();
+  }
+});
+
+test("a journal switch retries a busy upgrade after the other writer releases its lock", (t) => {
+  const path = temporary(t);
+  open({ path }).close();
+  const writer = new DatabaseSync(path);
+  try {
+    writer.exec("PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE");
+    // Release a real competing writer at the first busy result. This puts
+    // both handles at the same point on every run without a timing race.
+    const exec = DatabaseSync.prototype.exec;
+    let releases = 0;
+    t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+      try {
+        return exec.call(this, sql);
+      } catch (error) {
+        if (error.errcode === 5 && releases === 0) {
+          exec.call(writer, "ROLLBACK");
+          releases++;
+        }
+        throw error;
+      }
+    });
+    open({ path }).close();
+    assert.equal(releases, 1);
+  } finally {
+    writer.close();
+  }
+  const probe = new DatabaseSync(path);
+  try {
+    assert.equal(
+      probe.prepare("PRAGMA journal_mode").get().journal_mode,
+      "wal",
+    );
+  } finally {
+    probe.close();
+  }
+});
+
 test("retention belongs to the file and foreign SQLite files stay intact", async (t) => {
   const path = temporary(t);
   const other = new DatabaseSync(path);

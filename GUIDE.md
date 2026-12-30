@@ -46,6 +46,8 @@ The API accepts UTF-8 strings, Buffer and Uint8Array. Reads return owned Buffer 
 
 Ranges include `begin` and exclude `end`. `getRange()` covers all user keys. `getPrefix(p)` and `clearPrefix(p)` include the exact prefix key. The empty prefix addresses the entire user keyspace. `limit: 0` reads the entire requested range. `reverse: true` starts at the upper end. Each result has `key` and `value` fields.
 
+The embedded engine orders pending keys on the first range read in a transaction. Subsequent scan pages seek into that order and resolve the current value for each key. Adding or removing pending keys refreshes the order on the next range read.
+
 ```js
 import { open, KeySelector } from "foundationdb-typescript";
 
