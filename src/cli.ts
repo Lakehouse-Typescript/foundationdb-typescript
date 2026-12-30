@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { bytes, integer, prefixRange } from "./bytes.js";
@@ -6,7 +7,11 @@ import { openCluster } from "./cluster.js";
 import { open, type Transaction } from "./database.js";
 import { FDBError } from "./errors.js";
 
-const help = `Usage: foundationdb-ts (--db FILE | --cluster FILE) [options] COMMAND
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName =
+  invokedName === "foundationdb-typescript" ? invokedName : "foundationdb-ts";
+
+const help = `Usage: ${cliName} (--db FILE | --cluster FILE) [options] COMMAND
 
   get KEY                       Print a JSON string or null
   set KEY VALUE                 Write a value
@@ -21,10 +26,11 @@ Options:
   --hex                         Read and print keys and values in hex
   --limit N                     Limit scan or range rows
   --reverse                     Scan in descending key order
-  --help                        Print this help
+  -h, --help                    Print this help
+  --version                     Print the package version
 
 Example:
-  echo '[["set","city","Oslo"],["add","visits","1"]]' | foundationdb-ts --db shop.sqlite batch`;
+  echo '[["set","city","Oslo"],["add","visits","1"]]' | ${cliName} --db shop.sqlite batch`;
 
 function mainArgs() {
   return parseArgs({
@@ -40,6 +46,13 @@ function mainArgs() {
   });
 }
 async function main(): Promise<void> {
+  if (process.argv.length === 3 && process.argv[2] === "--version") {
+    const { version } = createRequire(import.meta.url)("../package.json") as {
+      version: string;
+    };
+    console.log(version);
+    return;
+  }
   const { values: flags, positionals } = mainArgs();
   if (flags.help || !positionals.length) {
     console.log(help);
@@ -132,5 +145,12 @@ main().catch((error) => {
   console.error(
     error instanceof FDBError ? `FDB ${error.code}: ${message}` : message,
   );
+  if (
+    error instanceof Error &&
+    "code" in error &&
+    error.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION"
+  ) {
+    console.error(`Run ${cliName} --help for usage.`);
+  }
   process.exitCode = 1;
 });

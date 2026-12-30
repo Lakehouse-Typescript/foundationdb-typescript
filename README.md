@@ -2,7 +2,7 @@
 
 Update related keys in one transaction, scan them in byte order, and watch for changes. Use a private in-memory database, reopen a local file across processes, or connect to a FoundationDB cluster through the same async TypeScript API.
 
-Node.js 22.15+ · [Features](FEATURES.md) · [Guide](GUIDE.md) · [Transfer example](examples/transfers.mjs)
+Node.js 22.15+ · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/foundationdb-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/foundationdb-typescript/blob/main/GUIDE.md) · [Transfer example](examples/transfers.mjs) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs)
 
 ## Quick start
 
@@ -113,6 +113,12 @@ try {
 ```
 
 The [guide](GUIDE.md) covers deployment choices, binary encodings, directory management, commit versions, retries and watch lifetimes.
+
+## Command line
+
+After `npm run build`, use `node dist/cli.js --help` for options or `node dist/cli.js --version` to check the version. The installed command is `foundationdb-ts`.
+
+After populating `shop.sqlite`, run `node dist/cli.js --db shop.sqlite scan order/ --limit 5` to inspect the first five matching keys as JSON Lines. Add `--reverse` to start at the other end of the range.
 
 ## Development
 
