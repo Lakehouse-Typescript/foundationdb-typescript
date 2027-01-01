@@ -476,3 +476,5 @@ export class DirectoryLayer {
 }
 
 export const directory = new DirectoryLayer();
+
+export type { Context as DirectoryContext };

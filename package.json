@@ -2,6 +2,14 @@
   "name": "foundationdb-typescript",
   "version": "0.1.0",
   "description": "Ordered transactional key-value storage for Node.js, embedded or connected to FoundationDB.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/foundationdb-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/foundationdb-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/foundationdb-typescript/issues"
+  },
   "type": "module",
   "keywords": [
     "foundationdb",

@@ -46,4 +46,5 @@ export {
   type DirectoryOptions,
   type DirectoryLayerOptions,
   type CreateDirectoryOptions,
+  type DirectoryContext,
 } from "./directory.js";
