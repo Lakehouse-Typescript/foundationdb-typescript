@@ -1,6 +1,8 @@
 # Features
 
-[Quick start](README.md) · [Guide](GUIDE.md) · [Transfer example](examples/transfers.mjs)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](GUIDE.md)
+
+[Transfer example](examples/transfers.mjs)
 
 ## Choose a backend
 

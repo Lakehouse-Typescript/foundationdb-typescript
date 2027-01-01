@@ -1,6 +1,10 @@
 # Using FoundationDB TypeScript
 
-[Quick start](README.md) · [Features](FEATURES.md) · [Transfer example](examples/transfers.mjs)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
+
+[Open and close a database](#open-and-close-a-database) · [Transactions and retries](#transactions-and-retries) · [Bytes, ranges and selectors](#bytes-ranges-and-selectors) · [Atomic operations and watches](#atomic-operations-and-watches) · [Tuples and versionstamps](#tuples-and-versionstamps) · [Directories](#directories) · [CLI](#cli) · [Run the cluster suite](#run-the-cluster-suite)
+
+[Transfer example](examples/transfers.mjs)
 
 ## Open and close a database
 

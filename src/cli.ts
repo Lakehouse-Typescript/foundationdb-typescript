@@ -26,8 +26,8 @@ Options:
   --hex                         Read and print keys and values in hex
   --limit N                     Limit scan or range rows
   --reverse                     Scan in descending key order
-  -h, --help                    Print this help
-  --version                     Print the package version
+  -h, --help                    Show this help
+  --version                     Print the installed version
 
 Example:
   echo '[["set","city","Oslo"],["add","visits","1"]]' | ${cliName} --db shop.sqlite batch`;
