@@ -1,6 +1,7 @@
 {
   "name": "foundationdb-typescript",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "description": "Ordered transactional key-value storage for Node.js, embedded or connected to FoundationDB.",
   "repository": {
     "type": "git",

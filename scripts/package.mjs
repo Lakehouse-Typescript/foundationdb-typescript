@@ -21,12 +21,13 @@ try {
   );
   assert(
     archive.files.every(({ path }) =>
-      /^(dist\/|examples\/|README.md$|GUIDE.md$|FEATURES.md$|package.json$)/.test(
+      /^(dist\/|examples\/|README.md$|GUIDE.md$|FEATURES.md$|LICENSE$|package.json$)/.test(
         path,
       ),
     ),
     "Unexpected package files",
   );
+  assert.ok(archive.files.some(({ path }) => path === "LICENSE"));
   writeFileSync(
     join(root, "package.json"),
     JSON.stringify({ private: true, type: "module" }),
