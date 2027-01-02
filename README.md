@@ -1,4 +1,4 @@
-# FoundationDB TypeScript
+# FoundationDB TypeScript - Transactional key-value storage for Node.js
 
 Update related keys in one transaction, scan them in byte order, and watch for changes. Use a private in-memory database, reopen a local file across processes, or connect to a FoundationDB cluster through the same async TypeScript API.
 
