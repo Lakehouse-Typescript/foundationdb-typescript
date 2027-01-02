@@ -16,8 +16,9 @@ export class PendingWatch implements Watch {
   readonly promise: Promise<void>;
   #resolve!: () => void;
   #reject!: (err: unknown) => void;
-  #finished = false;
-  constructor(private readonly release: () => void) {
+  #release: (() => void) | undefined;
+  constructor(release: () => void) {
+    this.#release = release;
     this.promise = new Promise((resolve, reject) => {
       this.#resolve = resolve;
       this.#reject = reject;
@@ -26,22 +27,33 @@ export class PendingWatch implements Watch {
     this.promise.catch(() => {});
   }
   get finished(): boolean {
-    return this.#finished;
+    return this.#release === undefined;
   }
   finish(error?: unknown): void {
-    if (this.#finished) return;
-    this.#finished = true;
-    this.release();
-    if (error === undefined) this.#resolve();
-    else this.#reject(error);
+    const release = this.#release;
+    if (!release) {
+      return;
+    }
+    this.#release = undefined;
+    release();
+    if (error === undefined) {
+      this.#resolve();
+    } else {
+      this.#reject(error);
+    }
   }
   cancel(): void {
     this.finish(new FDBError(ErrorCode.operationCancelled, "Watch cancelled"));
   }
 }
 
+export interface AttemptOptions {
+  timeout: number;
+  sizeLimit: number;
+  reportConflictingKeys: boolean;
+}
 export interface Driver {
-  begin(timeout: number, sizeLimit: number): Attempt;
+  begin(options: AttemptOptions): Attempt;
   close(): void;
 }
 type Result<T> = T | Promise<T>;
@@ -57,6 +69,8 @@ export interface Attempt {
     snapshot: boolean,
   ): Result<KeyValue[]>;
   getReadVersion(): Result<bigint>;
+  getEstimatedRangeSizeBytes(range: KeyRange): Result<number>;
+  getRangeSplitPoints(range: KeyRange, chunkSize: number): Result<Buffer[]>;
   getApproximateSize(): Result<number>;
   setReadVersion(version: bigint): void;
   mutate(mutation: Mutation, conflict: boolean): void;
@@ -64,5 +78,5 @@ export interface Attempt {
   conflicts(write: boolean): Result<KeyRange[]>;
   watch(key: Buffer): Watch;
   commit(): Result<CommitResult>;
-  cancel(): void;
+  cancel(reason: unknown): void;
 }

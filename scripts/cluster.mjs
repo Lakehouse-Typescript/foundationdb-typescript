@@ -124,9 +124,13 @@ async function differential(db) {
       ]);
       const body = (tx) => {
         for (const [op, k, v] of commands) {
-          if (op === "clear") tx.clear(k);
-          else if (op === "set") tx.set(k, v);
-          else tx.atomic(op, k, v);
+          if (op === "clear") {
+            tx.clear(k);
+          } else if (op === "set") {
+            tx.set(k, v);
+          } else {
+            tx.atomic(op, k, v);
+          }
         }
       };
       await db.transact(body);
@@ -153,31 +157,48 @@ async function differential(db) {
   }
 }
 
-async function selectorConflicts(db) {
+async function selectorConflicts(db, pending = false) {
   const local = open();
-  let seed = 121;
+  let seed = pending ? 741112 : 121;
+  const count = pending ? Number(process.env.FDB_SELECTOR_CASES ?? 2000) : 1200;
+  assert(
+    Number.isSafeInteger(count) && count > 0,
+    "Expected a positive FDB_SELECTOR_CASES",
+  );
   const random = (n) => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
     return Math.floor((seed * n) / 2 ** 32);
   };
-  const bound = () =>
-    new KeySelector(
-      String.fromCharCode(97 + random(9)),
-      !!random(2),
-      random(8) - 3,
-    );
+  const key = () => String.fromCharCode(97 + random(pending ? 16 : 9));
+  const bound = () => new KeySelector(key(), !!random(2), random(8) - 3);
   try {
-    for (const backend of [db, local])
+    for (const backend of [db, local]) {
       await backend.transact((tx) => {
-        for (const k of "bdfh") tx.set(k, k);
+        for (const k of pending ? "acegikmo" : "bdfh") {
+          tx.set(k, k);
+        }
       });
-    for (let i = 0; i < 1200; i++) {
+    }
+    for (let i = 0; i < count; i++) {
       const start = bound(),
         stop = bound();
       const options = { reverse: !!random(2), limit: random(4) };
+      const writes = Array.from({ length: pending ? random(5) + 1 : 0 }, () => {
+        const [a, b] = [key(), key()].sort();
+        return [random(3), a, b];
+      });
       const query = async (backend) => {
         const tx = backend.createTransaction();
         try {
+          for (const [op, a, b] of writes) {
+            if (op === 0) {
+              tx.clearRange(a, b);
+            } else if (op === 1) {
+              tx.set(b, "x");
+            } else {
+              tx.clear(a);
+            }
+          }
           const rows = await tx.getRange(start, stop, options);
           return { rows, conflicts: await tx.getReadConflictRanges() };
         } finally {
@@ -187,11 +208,11 @@ async function selectorConflicts(db) {
       assert.deepEqual(
         await query(local),
         await query(db),
-        JSON.stringify({ i, start, stop, options }),
+        JSON.stringify({ i, start, stop, options, writes }),
       );
     }
     console.log(
-      "1,200 selector results and read conflict ranges matched the cluster.",
+      `${count.toLocaleString("en-US")} selector results and read conflict ranges matched the cluster${pending ? " with pending writes" : ""}.`,
     );
   } finally {
     local.close();
@@ -270,6 +291,8 @@ async function testCluster() {
     await differential(db);
     await db.clearPrefix("");
     await selectorConflicts(db);
+    await db.clearPrefix("");
+    await selectorConflicts(db, true);
     await db.clearPrefix("");
     await crossLanguage(db, clusterFile);
   } finally {

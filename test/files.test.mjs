@@ -76,8 +76,9 @@ test(
       ),
     );
     t.after(() => {
-      if (child.exitCode === null && child.signalCode === null)
+      if (child.exitCode === null && child.signalCode === null) {
         child.kill("SIGKILL");
+      }
     });
     const end = once(child, "exit");
     const started = await Promise.race([once(child.stdout, "data"), end]);
@@ -202,6 +203,46 @@ test("a journal switch retries a busy upgrade after the other writer releases it
   }
 });
 
+test("a busy file retry keeps the original key, value, operand and range", async (t) => {
+  const path = temporary(t);
+  const db = open({ path });
+  const writer = new DatabaseSync(path);
+  t.after(() => {
+    writer.close();
+    db.close();
+  });
+  const exec = DatabaseSync.prototype.exec;
+  let retries = 0;
+  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    try {
+      return exec.call(this, sql);
+    } catch (error) {
+      if (error.errcode === 5 && sql === "BEGIN IMMEDIATE" && this !== writer) {
+        exec.call(writer, "ROLLBACK");
+        retries++;
+      }
+      throw error;
+    }
+  });
+  async function contend(action, ...inputs) {
+    writer.exec("BEGIN IMMEDIATE");
+    const buffers = inputs.map((value) => Buffer.from(value));
+    const pending = action(...buffers);
+    for (const buffer of buffers) {
+      buffer.fill(122);
+    }
+    await pending;
+  }
+  await contend((k, v) => db.set(k, v), "a", "original");
+  assert.equal(String(await db.get("a")), "original");
+  await contend((k, v) => db.add(k, v), "count", [1]);
+  assert.deepEqual(await db.get("count"), Buffer.of(1));
+  await contend((lo, hi) => db.clearRange(lo, hi), "a", "b");
+  assert.equal(await db.get("a"), undefined);
+  assert.equal(await db.get("z"), undefined);
+  assert.equal(retries, 3);
+});
+
 test("retention belongs to the file and foreign SQLite files stay intact", async (t) => {
   const path = temporary(t);
   const other = new DatabaseSync(path);
@@ -249,6 +290,18 @@ test("command line supports text, binary, range bounds and all-or-nothing batche
     ]),
   );
   assert.equal(cli(["get", "missing"]), "null");
+  assert.equal(cli(["size"]), "6");
+  assert.equal(cli(["size", "b"]), "2");
+  assert.equal(
+    cli(["split", "a", "d", "4"]),
+    '{"begin":"a","end":"c"}\n{"begin":"c","end":"d"}',
+  );
+  assert.equal(
+    cli(["--hex", "split", "61", "64", "4"]),
+    '{"begin":"61","end":"63"}\n{"begin":"63","end":"64"}',
+  );
+  assert.match(cli(["split", "a", "d", "0"], undefined, false), /chunk size/);
+  assert.match(cli(["--limit", "1e3", "scan"], undefined, false), /decimal/);
   assert.equal(
     cli(["--reverse", "--limit", "1", "range", "a", "c"]),
     '{"key":"b","value":"2"}',

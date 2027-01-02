@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import {
   open,
+  transactOnce,
   directory,
   int64,
   readInt64,
@@ -23,35 +24,36 @@ try {
   });
 
   async function transfer(id, from, to, amount) {
-    if (amount <= 0n || from === to)
+    if (amount <= 0n || from === to) {
       throw new RangeError("Expected a positive transfer between two accounts");
-    return db.transact(async (tx) => {
-      const receipt = receipts.pack([id]);
-      const details = pack([from, to, amount]);
-      const existing = await tx.get(receipt);
-      if (existing) {
-        if (!existing.equals(details))
-          throw new Error("Transfer ID already used with different details");
-        return false;
-      }
+    }
+    const receipt = receipts.pack([id]);
+    const details = pack([from, to, amount]);
+    const { result, replayed } = await transactOnce(db, receipt, async (tx) => {
       const debit = accounts.pack([from]);
       const credit = accounts.pack([to]);
       const [balance, recipient] = await Promise.all([
         tx.get(debit),
         tx.get(credit),
       ]);
-      if (!balance || !recipient)
+      if (!balance || !recipient) {
         throw new Error("Expected two registered accounts");
-      if (readInt64(balance) < amount) throw new Error("Insufficient funds");
+      }
+      if (readInt64(balance) < amount) {
+        throw new Error("Insufficient funds");
+      }
       tx.add(debit, -amount);
       tx.add(credit, amount);
-      tx.set(receipt, details);
       tx.setVersionstampedKey(
         history.packWithVersionstamp([Versionstamp.incomplete(), id]),
         details,
       );
-      return true;
+      return details;
     });
+    if (!result.equals(details)) {
+      throw new Error("Transfer ID already used with different details");
+    }
+    return !replayed;
   }
 
   const attempts = await Promise.all([
@@ -64,8 +66,9 @@ try {
     balances.map((row) => readInt64(row.value)),
     [70n, 30n],
   );
-  for (const { key, value } of balances)
+  for (const { key, value } of balances) {
     console.log(accounts.unpack(key)[0], readInt64(value).toString());
+  }
 
   const events = await db.getPrefix(history.prefix);
   assert.equal(events.length, 1);

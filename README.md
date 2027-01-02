@@ -14,7 +14,7 @@ npm run build
 node examples/transfers.mjs
 ```
 
-Two requests submit the same payment. A receipt keyed by payment ID makes the transfer apply once.
+Two requests submit the same payment. [`transactOnce`](GUIDE.md#replay-a-request) records a receipt under the payment ID so both callers get the same result and the balances change once.
 
 ```text
 Ada 70
@@ -119,6 +119,19 @@ The [guide](GUIDE.md) covers deployment choices, binary encodings, directory man
 After `npm run build`, use `node dist/cli.js --help` for options or `node dist/cli.js --version` to check the version. The installed command is `foundationdb-ts`.
 
 After populating `shop.sqlite`, run `node dist/cli.js --db shop.sqlite scan order/ --limit 5` to inspect the first five matching keys as JSON Lines. Add `--reverse` to start at the other end of the range.
+
+Use `size` to count the key and value bytes for these orders. Use `split` to [plan a scan](GUIDE.md#plan-a-scan) in adjacent ranges, each targeting 10 bytes here.
+
+```sh
+node dist/cli.js --db shop.sqlite size order/
+node dist/cli.js --db shop.sqlite split order/ order0 10
+```
+
+```text
+23
+{"begin":"order/","end":"order/2"}
+{"begin":"order/2","end":"order0"}
+```
 
 ## Run the example locally
 

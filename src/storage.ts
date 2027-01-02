@@ -3,8 +3,8 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { integer, type KeyRange, type KeyValue } from "./bytes.js";
 import type { Batch } from "./batch.js";
 import { ErrorCode, FDBError } from "./errors.js";
-import type { Ranges } from "./ranges.js";
-import type { CommitResult } from "./driver.js";
+import { Ranges } from "./ranges.js";
+import type { AttemptOptions, CommitResult } from "./driver.js";
 
 export interface OpenOptions {
   /** A local SQLite file. Omit for a private in-memory database. */
@@ -84,8 +84,9 @@ export class Storage {
       "node:sqlite",
     ) as typeof import("node:sqlite");
     const path = options.path === undefined ? ":memory:" : options.path;
-    if (typeof path !== "string" || !path || path.includes("\0"))
+    if (typeof path !== "string" || !path || path.includes("\0")) {
       throw new TypeError("Expected a database file path");
+    }
     const history = integer(
       "historyVersions",
       options.historyVersions ?? 10_000,
@@ -159,7 +160,9 @@ export class Storage {
         this.#db.exec("COMMIT");
         return result;
       } catch (error) {
-        if (this.#db.isTransaction !== false) this.#db.exec("ROLLBACK");
+        if (this.#db.isTransaction !== false) {
+          this.#db.exec("ROLLBACK");
+        }
         throw error;
       }
     } catch (error) {
@@ -187,6 +190,36 @@ export class Storage {
       "SELECT v FROM cells WHERE k=? AND since<=? AND (until IS NULL OR until>?) ORDER BY since DESC LIMIT 1",
     ).get(key, version, version);
     return row && Buffer.from(row.v as Uint8Array);
+  }
+
+  // Planning describes live storage and adds no read conflicts. SQLite can
+  // read blob lengths without copying the values across the JS boundary.
+  rangeSize({ begin, end }: KeyRange): number {
+    return this.#run(false, () => {
+      const row = this.#sql(
+        "SELECT coalesce(sum(length(k)+length(v)),0) AS bytes FROM cells INDEXED BY live WHERE k>=? AND k<? AND until IS NULL",
+      ).get(begin, end)!;
+      return Number(row.bytes);
+    });
+  }
+
+  splitPoints({ begin, end }: KeyRange, chunkSize: number): Buffer[] {
+    return this.#run(false, () => {
+      const points = [begin];
+      let total = 0;
+      const rows = this.#sql(
+        "SELECT k,length(k)+length(v) AS bytes FROM cells INDEXED BY live WHERE k>=? AND k<? AND until IS NULL ORDER BY k",
+      ).iterate(begin, end);
+      for (const row of rows) {
+        if (total >= chunkSize) {
+          points.push(Buffer.from(row.k as Uint8Array));
+          total = 0;
+        }
+        total += Number(row.bytes);
+      }
+      points.push(end);
+      return points;
+    });
   }
 
   *scan(
@@ -228,35 +261,52 @@ export class Storage {
     });
   }
 
+  #checkConflicts(readVersion: bigint, reads: Ranges, report: boolean): void {
+    const matches = report ? new Ranges() : undefined;
+    const message = "Read conflict with a newer transaction";
+    for (const row of this.#sql(
+      "SELECT lo,hi FROM conflicts WHERE rev>?",
+    ).iterate(readVersion)) {
+      const write = {
+        begin: Buffer.from(row.lo as Uint8Array),
+        end: Buffer.from(row.hi as Uint8Array),
+      };
+      if (!matches) {
+        if (reads.intersects(write)) {
+          throw new FDBError(ErrorCode.notCommitted, message);
+        }
+      } else {
+        for (const range of reads.overlapping(write)) {
+          matches.add(range);
+        }
+      }
+    }
+    if (matches?.items.length) {
+      throw new FDBError(ErrorCode.notCommitted, message, {
+        conflictingRanges: matches.items.map(({ begin, end }) => ({
+          begin: Buffer.from(begin),
+          end: Buffer.from(end),
+        })),
+      });
+    }
+  }
+
   commit(
     requested: bigint | undefined,
     reads: Ranges,
     writes: Ranges,
     mutations: Batch,
-    sizeLimit: number,
+    { sizeLimit, reportConflictingKeys }: AttemptOptions,
   ): CommitResult {
-    if (!mutations.log.length && !writes.items.length)
+    if (!mutations.log.length && !writes.items.length) {
       return { version: -1n, versionstamp: undefined };
+    }
     return this.#run(true, () => {
       const { head, floor, retention } = this.#state();
       const readVersion = requested ?? head;
       validateVersion(readVersion, head, floor);
       if (readVersion < head && reads.items.length) {
-        for (const row of this.#sql(
-          "SELECT lo,hi FROM conflicts WHERE rev>?",
-        ).iterate(readVersion)) {
-          if (
-            reads.intersects({
-              begin: Buffer.from(row.lo as Uint8Array),
-              end: Buffer.from(row.hi as Uint8Array),
-            })
-          ) {
-            throw new FDBError(
-              ErrorCode.notCommitted,
-              "Read conflict with a newer transaction",
-            );
-          }
-        }
+        this.#checkConflicts(readVersion, reads, reportConflictingKeys);
       }
       const version = head + 1n;
       const versionstamp = Buffer.alloc(10);
@@ -276,27 +326,32 @@ export class Storage {
       for (const { key } of batch.points.values()) {
         const previous = this.get(key, head);
         const value = batch.value(key, previous);
-        if (previous === undefined && value === undefined) continue;
+        if (previous === undefined && value === undefined) {
+          continue;
+        }
         if (previous && value?.equals(previous)) {
           // A clear followed by a restoring set is invisible to watches.
-          if (batch.clears.items.length)
+          if (batch.clears.items.length) {
             this.#sql("UPDATE cells SET until=NULL WHERE k=? AND until=?").run(
               key,
               version,
             );
+          }
           continue;
         }
-        if (previous)
+        if (previous) {
           this.#sql("UPDATE cells SET until=? WHERE k=? AND until IS NULL").run(
             version,
             key,
           );
-        if (value)
+        }
+        if (value) {
           this.#sql("INSERT INTO cells (k,since,v) VALUES (?,?,?)").run(
             key,
             version,
             value,
           );
+        }
       }
       for (const { begin, end } of writes.items) {
         this.#sql("INSERT INTO conflicts VALUES (?,?,?)").run(
@@ -323,11 +378,13 @@ export class Storage {
 }
 
 function validateVersion(version: bigint, head: bigint, floor: bigint): void {
-  if (version < floor)
+  if (version < floor) {
     throw new FDBError(ErrorCode.pastVersion, "Read version has expired");
-  if (version > head)
+  }
+  if (version > head) {
     throw new FDBError(
       ErrorCode.futureVersion,
       "Read version is in the future",
     );
+  }
 }

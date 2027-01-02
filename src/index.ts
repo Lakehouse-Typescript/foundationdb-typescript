@@ -15,10 +15,16 @@ export {
   type InputPage,
   type PageResult,
 } from "./checkpoint.js";
+export { transactOnce, type ReceiptResult } from "./receipt.js";
 export { openCluster, type ClusterOptions } from "./cluster.js";
 export type { OpenOptions } from "./storage.js";
 export type { CommitResult, Watch } from "./driver.js";
-export { FDBError, ErrorCode } from "./errors.js";
+export {
+  FDBError,
+  ErrorCode,
+  CommitMetadataError,
+  type CommitOutcome,
+} from "./errors.js";
 export type { AtomicOperation } from "./mutations.js";
 export {
   KeySelector,

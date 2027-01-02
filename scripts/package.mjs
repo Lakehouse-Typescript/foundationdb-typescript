@@ -61,6 +61,19 @@ const options:OpenOptions = {path:"consumer.sqlite"};
   });
   assert.equal(result,"Oslo");
   assert.equal(versionstamp?.readBigUInt64BE(),version);
+  const child = await dir.create(db, "child");
+  assert(await dir.exists(db,"child"));
+  const watcher = await db.setAndWatch(child.pack([1]),"ready");
+  const cleared = await db.clearAndWatch(child.pack([1]));
+  await watcher.promise;
+  cleared.cancel();
+  await child.removeIfExists(db);
+  const size: number = await db.getEstimatedRangeSizeBytes();
+  assert(size>0);
+  await db.transact(async tx=>{
+    const points: Buffer[] = await tx.snapshot.getRangeSplitPoints("a","z",4096);
+    assert(points.length>=2);
+  },{reportConflictingKeys:true});
   assert.deepEqual(unpack(pack(key)),key);
   assert.throws(()=>openCluster(),/optional foundationdb/);
 }

@@ -1,9 +1,10 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { addAbortListener } from "node:events";
 import {
   END,
   START,
-  KeySelector,
   MAX_TRANSACTION_SIZE,
+  bytes,
   int64,
   integer,
   keyAfter,
@@ -31,109 +32,29 @@ import {
   type Mutation,
 } from "./mutations.js";
 import type { OpenOptions } from "./storage.js";
+import {
+  Reader,
+  interval,
+  type RangeOptions,
+  type ScanOptions,
+  type ReadTransaction,
+} from "./reader.js";
+export type { RangeOptions, ScanOptions, ReadTransaction };
 
-export interface RangeOptions {
-  /** Zero reads to the end of the range. */
-  limit?: number;
-  reverse?: boolean;
-}
-export interface ScanOptions extends RangeOptions {
-  batchSize?: number;
-}
 export interface TransactionOptions {
   /** Milliseconds across all attempts. Zero disables the deadline. */
   timeoutMs?: number;
   signal?: AbortSignal;
   /** Commit size limit in bytes, including conflict ranges. */
   sizeLimit?: number;
+  /** Attach conflicting read ranges to FDBError on a failed commit. */
+  reportConflictingKeys?: boolean;
 }
 export interface RetryOptions extends TransactionOptions {
   /** Maximum retries after the first attempt. Defaults to 10. */
   retryLimit?: number;
-  /** Enable only for transactions safe to apply twice. */
+  /** Replay retryable unknown outcomes only for idempotent transactions. */
   retryUnknownResult?: boolean;
-}
-
-export interface ReadTransaction {
-  get(key: Bytes): Promise<Buffer | undefined>;
-  getKey(bound: KeyBound): Promise<Buffer>;
-  getRange(
-    begin?: KeyBound,
-    end?: KeyBound,
-    options?: RangeOptions,
-  ): Promise<KeyValue[]>;
-  getPrefix(prefix: Bytes, options?: RangeOptions): Promise<KeyValue[]>;
-  scan(
-    begin?: KeyBound,
-    end?: KeyBound,
-    options?: ScanOptions,
-  ): AsyncIterable<KeyValue>;
-  getReadVersion(): Promise<bigint>;
-}
-
-class Reader implements ReadTransaction {
-  constructor(
-    private readonly active: () => Attempt,
-    private readonly isSnapshot: boolean,
-  ) {}
-  async get(key: Bytes): Promise<Buffer | undefined> {
-    return this.active().get(keyBytes(key), this.isSnapshot);
-  }
-  async getKey(bound: KeyBound): Promise<Buffer> {
-    return this.active().getKey(selector(bound), this.isSnapshot);
-  }
-  async getRange(
-    begin: KeyBound = START,
-    end: KeyBound = END,
-    options: RangeOptions = {},
-  ): Promise<KeyValue[]> {
-    return this.active().getRange(
-      selector(begin),
-      selector(end),
-      integer("limit", options.limit ?? 0),
-      options.reverse ?? false,
-      this.isSnapshot,
-    );
-  }
-  async getPrefix(
-    prefix: Bytes,
-    options: RangeOptions = {},
-  ): Promise<KeyValue[]> {
-    const { begin, end } = prefixRange(prefix);
-    return this.getRange(begin, end, options);
-  }
-  async *scan(
-    begin: KeyBound = START,
-    end: KeyBound = END,
-    options: ScanOptions = {},
-  ): AsyncIterable<KeyValue> {
-    let remaining = integer("limit", options.limit ?? 0) || Infinity;
-    const batchSize = integer("batchSize", options.batchSize ?? 256, 1);
-    const reverse = options.reverse ?? false;
-    let start = selector(begin),
-      stop = selector(end);
-    while (remaining > 0) {
-      const limit = Math.min(batchSize, remaining);
-      const rows = await this.getRange(start, stop, { limit, reverse });
-      if (!rows.length) return;
-      const last = rows[rows.length - 1]!.key;
-      if (reverse) stop = KeySelector.firstGreaterOrEqual(last);
-      else start = KeySelector.firstGreaterThan(last);
-      yield* rows;
-      if (rows.length < limit) return;
-      remaining -= rows.length;
-    }
-  }
-  async getReadVersion(): Promise<bigint> {
-    return this.active().getReadVersion();
-  }
-}
-
-function interval(begin: Bytes, end: Bytes): KeyRange {
-  const range = { begin: keyBytes(begin, true), end: keyBytes(end, true) };
-  if (range.begin.compare(range.end) > 0)
-    throw new FDBError(2005, "Range begin exceeds end");
-  return range;
 }
 
 export class Transaction extends Reader {
@@ -143,9 +64,9 @@ export class Transaction extends Reader {
   readonly #managed: boolean;
   #finished = false;
   #failure: unknown;
+  #stopBody: ((reason: unknown) => void) | undefined;
   #skipConflict = false;
   readonly #deadline: number;
-  readonly #signal: AbortSignal | undefined;
 
   private constructor(
     attempt: Attempt,
@@ -157,10 +78,23 @@ export class Transaction extends Reader {
     super(() => this.#check(), false);
     this.snapshot = new Reader(() => this.#check(), true);
     this.#attempt = attempt;
-    this.#release = release;
     this.#managed = managed;
     this.#deadline = deadline;
-    this.#signal = signal;
+    const timer =
+      deadline === Infinity
+        ? undefined
+        : setTimeout(
+            () => this.#cancel(timedOut()),
+            Math.ceil(deadline - performance.now()),
+          );
+    const listener =
+      signal && addAbortListener(signal, () => this.#cancel(signal.reason));
+    this.#release = () => {
+      clearTimeout(timer);
+      listener?.[Symbol.dispose]();
+      this.#stopBody = undefined;
+      release();
+    };
   }
 
   /** @internal */
@@ -174,10 +108,14 @@ export class Transaction extends Reader {
     return new Transaction(attempt, release, managed, until, signal);
   }
   #check(): Attempt {
-    if (this.#finished)
+    if (this.#finished) {
       throw this.#failure ?? new FDBError(2017, "Transaction already finished");
-    this.#signal?.throwIfAborted();
-    if (performance.now() >= this.#deadline) throw timedOut();
+    }
+    if (performance.now() >= this.#deadline) {
+      const error = timedOut();
+      this.#cancel(error);
+      throw error;
+    }
     return this.#attempt;
   }
   setReadVersion(version: bigint): void {
@@ -185,8 +123,9 @@ export class Transaction extends Reader {
       typeof version !== "bigint" ||
       version < 1n ||
       version > 0x7fff_ffff_ffff_ffffn
-    )
+    ) {
       throw new FDBError(2011, "Expected a positive signed 64-bit version");
+    }
     this.#check().setReadVersion(version);
   }
   #write(m: Mutation): void {
@@ -202,21 +141,28 @@ export class Transaction extends Reader {
   }
   clearRange(begin: Bytes, end: Bytes): void {
     const range = interval(begin, end);
-    if (!range.begin.equals(range.end))
+    if (!range.begin.equals(range.end)) {
       this.#write({ type: "clearRange", key: range.begin, end: range.end });
-    else this.#check();
+    } else {
+      this.#check();
+    }
   }
   clearPrefix(prefix: Bytes): void {
     const { begin, end } = prefixRange(prefix);
     this.clearRange(begin, end);
   }
   atomic(operation: AtomicOperation, key: Bytes, operand: Bytes): void {
-    if (!Object.hasOwn(mutations, operation))
+    if (!Object.hasOwn(mutations, operation)) {
       throw new TypeError("Unknown atomic operation");
+    }
     const k = keyBytes(key),
       value = valueBytes(operand);
-    if (operation === "setVersionstampedKey") stampOffset(k);
-    if (operation === "setVersionstampedValue") stampOffset(value);
+    if (operation === "setVersionstampedKey") {
+      stampOffset(k);
+    }
+    if (operation === "setVersionstampedValue") {
+      stampOffset(value);
+    }
     this.#write({ type: operation, key: k, value });
   }
   add(key: Bytes, amount: number | bigint | Uint8Array): void {
@@ -269,33 +215,46 @@ export class Transaction extends Reader {
     return this.#check().watch(keyBytes(key));
   }
   async commit(): Promise<CommitResult> {
-    if (this.#managed)
+    if (this.#managed) {
       throw new Error("The transaction callback commits automatically");
+    }
     return this.finish();
   }
   /** @internal */
+  run<T>(body: (tx: Transaction) => T | Promise<T>): Promise<T> {
+    // Closing a database or cancelling the transaction also interrupts a
+    // callback waiting on work outside the database.
+    return new Promise<T>((resolve, reject) => {
+      this.#stopBody = reject;
+      Promise.resolve(body(this)).then(resolve, reject);
+    });
+  }
+  /** @internal */
   async finish(): Promise<CommitResult> {
-    if (this.#finished)
-      throw this.#failure ?? new FDBError(2017, "Transaction already finished");
+    const attempt = this.#check();
+    this.#finished = true;
     try {
-      const attempt = this.#check();
-      this.#finished = true;
       return await attempt.commit();
     } catch (error) {
-      this.#finished = true;
       this.#failure = error;
-      this.#attempt.cancel();
+      this.#attempt.cancel(error);
       throw error;
     } finally {
       this.#release();
     }
   }
   cancel(): void {
-    if (this.#finished) return;
+    this.#cancel(cancelled());
+  }
+  #cancel(reason: unknown): void {
+    if (this.#finished) {
+      return;
+    }
     this.#finished = true;
-    this.#failure = cancelled();
-    this.#attempt.cancel();
+    this.#failure = reason;
+    this.#stopBody?.(reason);
     this.#release();
+    this.#attempt.cancel(reason);
   }
   [Symbol.dispose](): void {
     this.cancel();
@@ -311,31 +270,9 @@ function deadline(options: TransactionOptions): number {
   return timeout ? performance.now() + timeout : Infinity;
 }
 
-async function runBody<T>(
-  body: () => T | Promise<T>,
-  until: number,
-  signal?: AbortSignal,
-): Promise<T> {
-  if (!signal && until === Infinity) return body();
-  let timer: NodeJS.Timeout | undefined;
-  let abort: (() => void) | undefined;
-  const stopped = new Promise<never>((_, reject) => {
-    if (until !== Infinity)
-      timer = setTimeout(
-        () => reject(timedOut()),
-        Math.ceil(until - performance.now()),
-      );
-    if (signal) {
-      abort = () => reject(signal.reason);
-      signal.addEventListener("abort", abort, { once: true });
-    }
-  });
-  try {
-    return await Promise.race([stopped, (async () => body())()]);
-  } finally {
-    clearTimeout(timer);
-    if (abort) signal!.removeEventListener("abort", abort);
-  }
+// Database helpers may retry after the caller reuses its buffers.
+function capture(input: Bytes): Bytes {
+  return typeof input === "string" ? input : bytes(input);
 }
 
 export class Database {
@@ -367,21 +304,29 @@ export class Database {
   #begin(
     managed: boolean,
     until: number,
-    { signal, sizeLimit }: TransactionOptions,
+    { signal, sizeLimit, reportConflictingKeys = false }: TransactionOptions,
   ): Transaction {
-    if (this.#closed) throw new Error("Database closed");
+    if (this.#closed) {
+      throw new Error("Database closed");
+    }
     signal?.throwIfAborted();
     const remaining = Math.ceil(until - performance.now());
-    if (remaining <= 0) throw timedOut();
-    const attempt = this.#driver.begin(
-      remaining === Infinity ? 0 : remaining,
-      integer(
+    if (remaining <= 0) {
+      throw timedOut();
+    }
+    if (typeof reportConflictingKeys !== "boolean") {
+      throw new TypeError("Expected a boolean for reportConflictingKeys");
+    }
+    const attempt = this.#driver.begin({
+      reportConflictingKeys,
+      timeout: remaining === Infinity ? 0 : remaining,
+      sizeLimit: integer(
         "sizeLimit",
         sizeLimit ?? MAX_TRANSACTION_SIZE,
         32,
         MAX_TRANSACTION_SIZE,
       ),
-    );
+    });
     const tx = Transaction.begin(
       attempt,
       () => this.#active.delete(tx),
@@ -400,12 +345,19 @@ export class Database {
     body: (tx: Transaction) => T | Promise<T>,
     options: RetryOptions = {},
   ): Promise<TransactionResult<T>> {
+    options = { ...options };
     const until = deadline(options);
     const retries = integer("retryLimit", options.retryLimit ?? 10);
+    if (
+      options.retryUnknownResult !== undefined &&
+      typeof options.retryUnknownResult !== "boolean"
+    ) {
+      throw new TypeError("Expected a boolean for retryUnknownResult");
+    }
     for (let i = 0; ; i++) {
       const tx = this.#begin(true, until, options);
       try {
-        const result = await runBody(() => body(tx), until, options.signal);
+        const result = await tx.run(body);
         const commit = await tx.finish();
         return { ...commit, result };
       } catch (error) {
@@ -414,13 +366,19 @@ export class Database {
           !(error instanceof FDBError) ||
           !error.retryable ||
           i >= retries ||
-          (error.maybeCommitted && !options.retryUnknownResult)
-        )
+          (error.commitOutcome === "unknown" && !options.retryUnknownResult)
+        ) {
           throw error;
+        }
         const delay = Math.min(250, 2 ** Math.min(i, 8)) * Math.random();
-        await sleep(Math.min(delay, until - performance.now()), undefined, {
-          signal: options.signal,
-        });
+        try {
+          await sleep(Math.min(delay, until - performance.now()), undefined, {
+            signal: options.signal,
+          });
+        } catch (reason) {
+          options.signal?.throwIfAborted();
+          throw reason;
+        }
       }
     }
   }
@@ -431,20 +389,45 @@ export class Database {
     return (await this.transactWithVersion(body, options)).result;
   }
   async get(key: Bytes): Promise<Buffer | undefined> {
-    return this.transact((tx) => tx.get(key));
+    const k = capture(key);
+    return this.transact((tx) => tx.get(k));
   }
   async getKey(bound: KeyBound): Promise<Buffer> {
-    return this.transact((tx) => tx.getKey(bound));
+    const key = selector(bound);
+    return this.transact((tx) => tx.getKey(key));
   }
   async getRange(
     begin: KeyBound = START,
     end: KeyBound = END,
     options?: RangeOptions,
   ): Promise<KeyValue[]> {
-    return this.transact((tx) => tx.getRange(begin, end, options));
+    const start = selector(begin),
+      stop = selector(end);
+    const settings = { ...options };
+    return this.transact((tx) => tx.getRange(start, stop, settings));
   }
   async getPrefix(prefix: Bytes, options?: RangeOptions): Promise<KeyValue[]> {
-    return this.transact((tx) => tx.getPrefix(prefix, options));
+    const { begin, end } = prefixRange(prefix);
+    return this.getRange(begin, end, options);
+  }
+  async getEstimatedRangeSizeBytes(
+    begin: Bytes = START,
+    end: Bytes = END,
+  ): Promise<number> {
+    const range = interval(begin, end);
+    return this.transact((tx) =>
+      tx.getEstimatedRangeSizeBytes(range.begin, range.end),
+    );
+  }
+  async getRangeSplitPoints(
+    begin: Bytes,
+    end: Bytes,
+    chunkSize: number,
+  ): Promise<Buffer[]> {
+    const range = interval(begin, end);
+    return this.transact((tx) =>
+      tx.getRangeSplitPoints(range.begin, range.end, chunkSize),
+    );
   }
   async *scan(
     begin: KeyBound = START,
@@ -459,29 +442,58 @@ export class Database {
     }
   }
   async set(key: Bytes, value: Bytes): Promise<void> {
-    await this.transact((tx) => tx.set(key, value));
+    const k = capture(key),
+      v = capture(value);
+    await this.transact((tx) => tx.set(k, v));
   }
   async clear(key: Bytes): Promise<void> {
-    await this.transact((tx) => tx.clear(key));
+    const k = capture(key);
+    await this.transact((tx) => tx.clear(k));
   }
   async clearRange(begin: Bytes, end: Bytes): Promise<void> {
-    await this.transact((tx) => tx.clearRange(begin, end));
+    const range = interval(begin, end);
+    await this.transact((tx) => tx.clearRange(range.begin, range.end));
   }
   async clearPrefix(prefix: Bytes): Promise<void> {
-    await this.transact((tx) => tx.clearPrefix(prefix));
+    const { begin, end } = prefixRange(prefix);
+    await this.clearRange(begin, end);
   }
   async atomic(
     operation: AtomicOperation,
     key: Bytes,
     operand: Bytes,
   ): Promise<void> {
-    await this.transact((tx) => tx.atomic(operation, key, operand));
+    const k = capture(key),
+      value = capture(operand);
+    await this.transact((tx) => tx.atomic(operation, k, value));
   }
   async add(key: Bytes, amount: number | bigint | Uint8Array): Promise<void> {
-    await this.transact((tx) => tx.add(key, amount));
+    await this.atomic(
+      "add",
+      key,
+      amount instanceof Uint8Array ? amount : int64(amount),
+    );
   }
   async watch(key: Bytes): Promise<Watch> {
-    return this.transact((tx) => tx.watch(key));
+    const captured = keyBytes(key);
+    return this.transact((tx) => tx.watch(captured));
+  }
+  /** Write and watch subsequent changes in the same transaction. */
+  async setAndWatch(key: Bytes, value: Bytes): Promise<Watch> {
+    const k = keyBytes(key);
+    const v = valueBytes(value);
+    return this.transact((tx) => {
+      tx.set(k, v);
+      return tx.watch(k);
+    });
+  }
+  /** Clear and watch for the next value in the same transaction. */
+  async clearAndWatch(key: Bytes): Promise<Watch> {
+    const k = keyBytes(key);
+    return this.transact((tx) => {
+      tx.clear(k);
+      return tx.watch(k);
+    });
   }
   async getAndWatch(
     key: Bytes,
@@ -493,9 +505,13 @@ export class Database {
     }));
   }
   close(): void {
-    if (this.#closed) return;
+    if (this.#closed) {
+      return;
+    }
     this.#closed = true;
-    for (const tx of this.#active) tx.cancel();
+    for (const tx of this.#active) {
+      tx.cancel();
+    }
     this.#driver.close();
   }
   [Symbol.dispose](): void {

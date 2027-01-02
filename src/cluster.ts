@@ -9,11 +9,12 @@ import { Database } from "./database.js";
 import {
   PendingWatch,
   type Attempt,
+  type AttemptOptions,
   type CommitResult,
   type Driver,
   type Watch,
 } from "./driver.js";
-import { FDBError } from "./errors.js";
+import { CommitMetadataError, ErrorCode, FDBError } from "./errors.js";
 import { mutations, type Mutation } from "./mutations.js";
 
 // Keep the optional native peer out of the public declaration graph.
@@ -27,6 +28,12 @@ interface NativeTransaction {
     options: { limit: number; reverse: boolean },
   ): Promise<[Buffer, Buffer][]>;
   getReadVersion(): Promise<Buffer>;
+  getEstimatedRangeSizeBytes(begin: Buffer, end: Buffer): Promise<number>;
+  getRangeSplitPoints(
+    begin: Buffer,
+    end: Buffer,
+    chunkSize: number,
+  ): Promise<Buffer[]>;
   getApproximateSize(): Promise<number>;
   setReadVersion(version: Buffer): void;
   setOption(code: number): void;
@@ -57,22 +64,89 @@ interface Binding {
   };
 }
 
-function normalize(error: unknown): never {
+function nativeError(error: unknown, duringCommit = false): unknown {
   if (
     error instanceof Error &&
     "code" in error &&
     typeof error.code === "number" &&
-    !(error instanceof FDBError)
+    (!(error instanceof FDBError) || duringCommit)
   ) {
-    throw new FDBError(error.code, error.message, { cause: error });
+    return new FDBError(error.code, error.message, {
+      cause: error,
+      duringCommit,
+    });
   }
-  throw error;
+  return error;
+}
+function normalize(error: unknown): never {
+  throw nativeError(error);
 }
 function call<T>(fn: () => T): T {
   try {
     return fn();
   } catch (error) {
     return normalize(error);
+  }
+}
+
+async function readRanges(
+  tr: NativeTransaction,
+  name: "conflicting_keys" | "read_conflict_range" | "write_conflict_range",
+): Promise<KeyRange[]> {
+  const prefix = Buffer.from(`\xff\xff/transaction/${name}/`, "latin1");
+  const end = Buffer.concat([prefix, Buffer.of(255, 255)]);
+  const rows = await call(() =>
+    tr.getRangeAll(prefix, end, { limit: 0, reverse: false }),
+  ).catch(normalize);
+  const ranges: KeyRange[] = [];
+  let start: Buffer | undefined;
+  for (const [key, value] of rows) {
+    const boundary = Buffer.from(key.subarray(prefix.length));
+    if (value.toString() === "1") {
+      start = boundary;
+    } else if (start) {
+      ranges.push({ begin: start, end: boundary });
+      start = undefined;
+    }
+  }
+  return ranges;
+}
+
+async function commit(
+  tr: NativeTransaction,
+  report: boolean,
+): Promise<CommitResult> {
+  const stamp = call(() => tr.getVersionstamp()).promise;
+  // A read-only or unsuccessful commit can reject the stamp first.
+  stamp.catch(() => {});
+  try {
+    await tr.rawCommit();
+  } catch (cause) {
+    const error = nativeError(cause, true);
+    if (
+      report &&
+      error instanceof FDBError &&
+      error.code === ErrorCode.notCommitted
+    ) {
+      // Preserve the original retry decision even if diagnostics are unavailable.
+      const conflictingRanges = await readRanges(tr, "conflicting_keys").catch(
+        () => undefined,
+      );
+      if (conflictingRanges) {
+        throw new FDBError(error.code, error.message, {
+          cause: error,
+          conflictingRanges,
+        });
+      }
+    }
+    throw error;
+  }
+  // Errors retrieving metadata after success must never replay the writes.
+  try {
+    const version = tr.getCommittedVersion().readBigInt64BE();
+    return { version, versionstamp: version < 0n ? undefined : await stamp };
+  } catch (cause) {
+    throw new CommitMetadataError(cause);
   }
 }
 
@@ -86,13 +160,20 @@ class ClusterDriver implements Driver {
   ) {
     this.#db = call(() => fdb.open(file));
   }
-  begin(timeout: number, sizeLimit: number): Attempt {
+  begin({
+    timeout,
+    sizeLimit,
+    reportConflictingKeys,
+  }: AttemptOptions): Attempt {
     const tr = call(() =>
       this.#db.rawCreateTransaction({
         timeout: timeout || this.timeout,
         size_limit: sizeLimit,
       }),
     );
+    if (reportConflictingKeys) {
+      call(() => tr.setOption(712));
+    }
     const read = (snapshot: boolean) => (snapshot ? tr.snapshot() : tr);
     const bound = (s: KeySelector) =>
       this.fdb.keySelector(s.key, s.orEqual, s.offset);
@@ -119,6 +200,12 @@ class ClusterDriver implements Driver {
         ).catch(normalize);
         return rows.map(([key, value]) => ({ key, value }));
       },
+      getEstimatedRangeSizeBytes: ({ begin, end }) =>
+        call(() => tr.getEstimatedRangeSizeBytes(begin, end)).catch(normalize),
+      getRangeSplitPoints: ({ begin, end }, chunkSize) =>
+        call(() => tr.getRangeSplitPoints(begin, end, chunkSize)).catch(
+          normalize,
+        ),
       getApproximateSize: () =>
         call(() => tr.getApproximateSize()).catch(normalize),
       getReadVersion: async () =>
@@ -133,7 +220,9 @@ class ClusterDriver implements Driver {
         }),
       mutate: (m: Mutation, conflict: boolean) =>
         call(() => {
-          if (!conflict) tr.setOption(30);
+          if (!conflict) {
+            tr.setOption(30);
+          }
           switch (m.type) {
             case "set":
               tr.set(m.key, m.value);
@@ -150,76 +239,60 @@ class ClusterDriver implements Driver {
         }),
       addConflict: ({ begin, end }: KeyRange, write: boolean) =>
         call(() => {
-          if (write) tr.addWriteConflictRange(begin, end);
-          else tr.addReadConflictRange(begin, end);
-        }),
-      conflicts: async (write) => {
-        const name = write ? "write" : "read";
-        const prefix = Buffer.from(
-          `\xff\xff/transaction/${name}_conflict_range/`,
-          "latin1",
-        );
-        const end = Buffer.concat([prefix, Buffer.of(255, 255)]);
-        const rows = await call(() =>
-          tr.getRangeAll(prefix, end, { limit: 0, reverse: false }),
-        ).catch(normalize);
-        const ranges: KeyRange[] = [];
-        let start: Buffer | undefined;
-        for (const [key, value] of rows) {
-          const boundary = Buffer.from(key.subarray(prefix.length));
-          if (value.toString() === "1") start = boundary;
-          else if (start) {
-            ranges.push({ begin: start, end: boundary });
-            start = undefined;
+          if (write) {
+            tr.addWriteConflictRange(begin, end);
+          } else {
+            tr.addReadConflictRange(begin, end);
           }
+        }),
+      conflicts: (write) =>
+        readRanges(tr, write ? "write_conflict_range" : "read_conflict_range"),
+      watch: (key) => this.#watch(tr, key, watches),
+      commit: () => commit(tr, reportConflictingKeys),
+      cancel: (reason) => {
+        for (const watch of watches) {
+          watch.finish(reason);
         }
-        return ranges;
-      },
-      watch: (key): Watch => {
-        const native = call(() => tr.watch(key, { throwAllErrors: true }));
-        let completed = false;
-        const watch = new PendingWatch(() => {
-          watches.delete(watch);
-          this.#watches.delete(watch);
-          if (!completed) native.cancel();
-        });
-        this.#watches.add(watch);
-        watches.add(watch);
-        native.promise.catch(normalize).then(
-          (changed) => {
-            completed = true;
-            if (changed) watch.finish();
-            else watch.cancel();
-          },
-          (error) => {
-            completed = true;
-            watch.finish(error);
-          },
-        );
-        return watch;
-      },
-      commit: async (): Promise<CommitResult> => {
-        const stamp = call(() => tr.getVersionstamp()).promise;
-        await call(() => tr.rawCommit()).catch(normalize);
-        const version = call(() => tr.getCommittedVersion()).readBigInt64BE();
-        if (version < 0n) return { version, versionstamp: undefined };
-        // After a successful commit a missing stamp must never replay the body.
-        const versionstamp = await stamp.catch((error) => {
-          throw new Error(
-            "Commit succeeded but its versionstamp was unavailable",
-            { cause: error },
-          );
-        });
-        return { version, versionstamp };
-      },
-      cancel: () => {
-        for (const watch of watches) watch.cancel();
         tr.rawCancel();
       },
     };
   }
+  #watch(
+    tr: NativeTransaction,
+    key: Buffer,
+    watches: Set<PendingWatch>,
+  ): Watch {
+    const native = call(() => tr.watch(key, { throwAllErrors: true }));
+    let completed = false;
+    const watch = new PendingWatch(() => {
+      watches.delete(watch);
+      this.#watches.delete(watch);
+      if (!completed) {
+        native.cancel();
+      }
+    });
+    this.#watches.add(watch);
+    watches.add(watch);
+    native.promise.catch(normalize).then(
+      (changed) => {
+        completed = true;
+        if (changed) {
+          watch.finish();
+        } else {
+          watch.cancel();
+        }
+      },
+      (error) => {
+        completed = true;
+        watch.finish(error);
+      },
+    );
+    return watch;
+  }
   close(): void {
-    for (const watch of this.#watches) watch.cancel();
+    for (const watch of this.#watches) {
+      watch.cancel();
+    }
     this.#db.close();
   }
 }

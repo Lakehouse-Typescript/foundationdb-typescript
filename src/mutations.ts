@@ -22,21 +22,25 @@ export type Mutation =
   | { type: "set" | AtomicOperation; key: Buffer; value: Buffer };
 
 export function mutationSize(m: Mutation): number {
-  const operand =
-    m.type === "clearRange"
-      ? m.end.length
-      : m.type === "clear"
-        ? m.key.length + 1
-        : m.value.length;
+  let operand: number;
+  if (m.type === "clearRange") {
+    operand = m.end.length;
+  } else if (m.type === "clear") {
+    operand = m.key.length + 1;
+  } else {
+    operand = m.value.length;
+  }
   return 44 + m.key.length + operand;
 }
 
 export function stampOffset(data: Buffer): number {
-  if (data.length < 14)
+  if (data.length < 14) {
     throw new RangeError("Expected ten version bytes and a four-byte offset");
+  }
   const pos = data.readUInt32LE(data.length - 4);
-  if (pos > data.length - 14)
+  if (pos > data.length - 14) {
     throw new RangeError("Versionstamp offset is outside its operand");
+  }
   return pos;
 }
 
@@ -49,7 +53,9 @@ export function substitute(data: Buffer, stamp: Buffer): Buffer {
 
 export function stampRange(key: Buffer, readVersion?: bigint): KeyRange {
   const lower = Buffer.alloc(10);
-  if (readVersion !== undefined) lower.writeBigUInt64BE(readVersion + 1n);
+  if (readVersion !== undefined) {
+    lower.writeBigUInt64BE(readVersion + 1n);
+  }
   const begin = substitute(key, lower);
   const end = keyAfter(substitute(key, Buffer.alloc(10, 255)));
   return { begin, end: end.compare(END) >= 0 ? END : end };
@@ -60,21 +66,30 @@ export function applyAtomic(
   current: Buffer | undefined,
   value: Buffer,
 ): Buffer | undefined {
-  if (op === "compareAndClear")
+  if (op === "compareAndClear") {
     return current?.equals(value) ? undefined : current;
-  if (!current) return value;
-  if (op === "byteMin") return current.compare(value) < 0 ? current : value;
-  if (op === "byteMax") return current.compare(value) > 0 ? current : value;
-  if (op === "appendIfFits")
+  }
+  if (!current) {
+    return value;
+  }
+  if (op === "byteMin") {
+    return current.compare(value) < 0 ? current : value;
+  }
+  if (op === "byteMax") {
+    return current.compare(value) > 0 ? current : value;
+  }
+  if (op === "appendIfFits") {
     return current.length + value.length > MAX_VALUE_SIZE
       ? current
       : Buffer.concat([current, value]);
+  }
   const result = Buffer.alloc(value.length);
   current.copy(result);
   if (op === "min" || op === "max") {
     for (let i = value.length - 1; i >= 0; i--) {
-      if (result[i] !== value[i])
+      if (result[i] !== value[i]) {
         return result[i]! > value[i]! === (op === "max") ? result : value;
+      }
     }
     return value;
   }

@@ -80,15 +80,18 @@ test("orders full-width integers across byte boundaries without rounding", () =>
   const cases = [0n];
   for (let i = 1n; i <= 255n; i++) {
     const boundary = 1n << (8n * i);
-    if (i < 255n)
+    if (i < 255n) {
       cases.push(boundary, boundary + 1n, -boundary, -boundary - 1n);
+    }
     cases.push(boundary - 1n, 1n - boundary);
   }
-  cases.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  cases.sort((a, b) => Number(a > b) - Number(a < b));
   for (const n of cases) {
     const encoded = pack([n]);
     assert.equal(BigInt(unpack(encoded)[0]), n);
-    if (last) assert(last.compare(encoded) < 0);
+    if (last) {
+      assert(last.compare(encoded) < 0);
+    }
     last = encoded;
   }
   assert.throws(() => pack([1n << 2040n]), /255/);
@@ -171,8 +174,9 @@ test("rejects malformed encodings, unsupported values and excessive nesting", ()
   ]) {
     assert.throws(() => unpack(Buffer.from(hex, "hex")), Error, hex);
   }
-  for (const item of [undefined, {}, new Date(), Symbol(), () => 1, "\ud800"])
+  for (const item of [undefined, {}, new Date(), Symbol(), () => 1, "\ud800"]) {
     assert.throws(() => pack([item]), TypeError);
+  }
   assert.throws(() => new UUID("x"), TypeError);
   assert.throws(() => new Float32(Buffer.alloc(8)), RangeError);
   const circular = [];

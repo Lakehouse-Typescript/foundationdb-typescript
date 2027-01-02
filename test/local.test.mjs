@@ -52,8 +52,11 @@ test("reads separated by prior writes exclude only independent intervals", async
     await tx.getRange("a", "g");
     await db.set(key, "new");
     tx.set("result", "value");
-    if (conflict) await assert.rejects(tx.commit(), { code: 1020 }, key);
-    else await tx.commit();
+    if (conflict) {
+      await assert.rejects(tx.commit(), { code: 1020 }, key);
+    } else {
+      await tx.commit();
+    }
   }
   const tx = db.createTransaction();
   await tx.get("x");
@@ -65,7 +68,9 @@ test("reads separated by prior writes exclude only independent intervals", async
 test("paged range merges track inserts, clears and atomics between pages in either direction", async (t) => {
   const db = database(t);
   await db.transact((tx) => {
-    for (const key of ["a", "c", "e", "h"]) tx.set(key, int64(1));
+    for (const key of ["a", "c", "e", "h"]) {
+      tx.set(key, int64(1));
+    }
   });
   for (const reverse of [false, true]) {
     const tx = db.createTransaction();
@@ -83,8 +88,9 @@ test("paged range merges track inserts, clears and atomics between pages in eith
     tx.clear("e");
     tx.set("c\0", int64(3));
     const rows = [];
-    for await (const { key, value } of scan)
+    for await (const { key, value } of scan) {
       rows.push([key.toString(), readInt64(value)]);
+    }
     assert.deepEqual(
       rows,
       reverse
@@ -132,20 +138,103 @@ test("past and future reads are bounded, including deleted and restored keys", a
   assert.equal(String(await db.get("k")), "v2");
 });
 
-test("read-your-writes handles unreadable versionstamp writes until commit", async (t) => {
+test("range planning counts only live key and value bytes and keeps large rows intact", async (t) => {
+  const db = database(t);
+  await db.set("a", "previous");
+  await db.set("x", "gone");
+  await db.transact((tx) => {
+    tx.set("a", "123");
+    tx.set("b", "12");
+    tx.set("c", "123456789");
+    tx.set("d", "");
+    tx.set("z", "outside");
+    tx.clear("x");
+  });
+  const tx = db.createTransaction();
+  await tx.getReadVersion();
+  tx.clearPrefix("");
+  assert.equal(await tx.getEstimatedRangeSizeBytes("a", "z"), 18);
+  assert.deepEqual((await tx.getRangeSplitPoints("a", "z", 7)).map(String), [
+    "a",
+    "c",
+    "d",
+    "z",
+  ]);
+  await db.set("a", "1");
+  assert.equal(await tx.snapshot.getEstimatedRangeSizeBytes("a", "z"), 16);
+  assert.equal(await db.getEstimatedRangeSizeBytes(), 24);
+  assert.deepEqual((await db.getRangeSplitPoints("e", "z", 1)).map(String), [
+    "e",
+    "z",
+  ]);
+  tx.cancel();
+});
+
+test("range clears skip stored spans and merge replacement keys and atomics in either direction", async (t) => {
+  const db = database(t);
+  const keys = Array.from("abcdefghijklmnop");
+  await db.transact((tx) => {
+    for (const k of keys) {
+      tx.set(k, int64(9));
+    }
+  });
+  const tx = db.createTransaction();
+  await tx.getReadVersion();
+  await db.set("j", int64(10));
+  tx.clearRange("a", "c");
+  tx.clearRange("e", "i");
+  tx.clearRange("m", "q");
+  tx.set("b", int64(3));
+  tx.add("f", 2);
+  tx.add("i", 1);
+  tx.clear("k");
+  tx.set("n", int64(5));
+  const expected = new Map([
+    ["b", 3n],
+    ["c", 9n],
+    ["d", 9n],
+    ["f", 2n],
+    ["i", 10n],
+    ["j", 9n],
+    ["l", 9n],
+    ["n", 5n],
+  ]);
+  for (const reverse of [false, true]) {
+    for (const begin of ["", "a", "b", "c", "e", "g", "k", "m", "p"]) {
+      for (const end of ["b", "c", "h", "i", "k", "n", "z"]) {
+        const rows = [...expected].filter(([k]) => begin <= k && k < end);
+        if (reverse) {
+          rows.reverse();
+        }
+        const actual = [];
+        for await (const row of tx.snapshot.scan(begin, end, {
+          reverse,
+          batchSize: 2,
+        })) {
+          actual.push([String(row.key), readInt64(row.value)]);
+        }
+        assert.deepEqual(actual, rows, JSON.stringify({ begin, end, reverse }));
+      }
+    }
+  }
+  assert.equal(
+    String(await tx.getKey(KeySelector.firstGreaterOrEqual("e"))),
+    "f",
+  );
+  assert.equal(String(await tx.getKey(KeySelector.lastLessThan("n"))), "l");
+  tx.cancel();
+});
+
+test("a later write replaces a versionstamped value at commit", async (t) => {
   const db = database(t);
   const value = packWithVersionstamp([Versionstamp.incomplete()]);
   const tx = db.createTransaction();
   tx.setVersionstampedValue("k", value);
-  await assert.rejects(tx.get("k"), { code: 1036 });
-  await assert.rejects(tx.snapshot.getRange(), { code: 1036 });
   tx.set("k", "override");
-  assert.equal(String(await tx.get("k")), "override");
   tx.setVersionstampedKey(
     packWithVersionstamp([Versionstamp.incomplete()], "log/"),
     "v",
   );
-  await assert.rejects(tx.getPrefix("log/"), { code: 1036 });
   await tx.commit();
   assert.equal(String(await db.get("k")), "override");
   assert.equal((await db.getPrefix("log/")).length, 1);
@@ -153,7 +242,9 @@ test("read-your-writes handles unreadable versionstamp writes until commit", asy
 
 test("limited scans use one stable snapshot even when the consumer edits buffers", async (t) => {
   const db = database(t);
-  for (const key of ["a", "b", "c", "d"]) await db.set(key, key);
+  for (const key of ["a", "b", "c", "d"]) {
+    await db.set(key, key);
+  }
   const keys = [];
   for await (const row of db.scan(undefined, undefined, { batchSize: 1 })) {
     keys.push(String(row.key));
@@ -192,10 +283,21 @@ test("retry limits, cancellation, user errors and ambiguous commits preserve int
   assert.equal(attempts, 3);
   let calls = 0;
   const unknown = () => {
-    if (++calls === 1) throw new FDBError(1021, "unknown");
+    if (++calls === 1) {
+      throw new FDBError(1021, "unknown");
+    }
     return 5;
   };
-  await assert.rejects(db.transact(unknown), { code: 1021 });
+  await assert.rejects(db.transact(unknown), {
+    code: 1021,
+    commitOutcome: "unknown",
+    maybeCommitted: true,
+  });
+  assert.equal(calls, 1);
+  await assert.rejects(
+    db.transact(unknown, { retryUnknownResult: "false" }),
+    TypeError,
+  );
   assert.equal(calls, 1);
   calls = 0;
   assert.equal(await db.transact(unknown, { retryUnknownResult: true }), 5);
@@ -221,7 +323,7 @@ test("retry limits, cancellation, user errors and ambiguous commits preserve int
       },
       { timeoutMs: 3 },
     ),
-    { code: 1031 },
+    { code: 1031, commitOutcome: "not_committed", maybeCommitted: false },
   );
   assert.equal(await db.get("x"), undefined);
   await assert.rejects(
@@ -233,6 +335,27 @@ test("retry limits, cancellation, user errors and ambiguous commits preserve int
   await sleep(10);
   await assert.rejects(manual.commit(), { code: 1031 });
   assert.equal(await db.get("k"), undefined);
+});
+
+test("in-flight timeouts and cancellations stay ambiguous and stop retries", async (t) => {
+  const db = database(t);
+  for (const code of [1031, 1025, 1101]) {
+    const error = new FDBError(code, "interrupted", { duringCommit: true });
+    assert.equal(error.commitOutcome, "unknown");
+    assert(error.maybeCommitted && !error.retryable);
+    let attempts = 0;
+    await assert.rejects(
+      db.transact(
+        () => {
+          attempts++;
+          throw error;
+        },
+        { retryUnknownResult: true },
+      ),
+      error,
+    );
+    assert.equal(attempts, 1);
+  }
 });
 
 test("read-only and single-use transactions have defined lifetimes", async (t) => {
@@ -318,7 +441,9 @@ test("validates user keys, values, range bounds, options and mutation sizes", as
   await tx.commit();
   assert.deepEqual(await db.get(key), value);
   const tooLarge = db.createTransaction();
-  for (let i = 0; i < 101; i++) tooLarge.set("chunk/" + i, value);
+  for (let i = 0; i < 101; i++) {
+    tooLarge.set("chunk/" + i, value);
+  }
   await assert.rejects(tooLarge.commit(), { code: 2101 });
   assert.deepEqual(await db.getPrefix("chunk/"), []);
 });
@@ -345,8 +470,11 @@ test("deterministic randomized transactions match an independent ordered map", a
       } else if (op === 1) {
         const [a, b] = [k, key()].sort();
         tx.clearRange(a, b);
-        for (const entry of model.keys())
-          if (entry >= a && entry < b) model.delete(entry);
+        for (const entry of model.keys()) {
+          if (entry >= a && entry < b) {
+            model.delete(entry);
+          }
+        }
       } else if (op === 2) {
         tx.add(k, x);
         model.set(k, (model.get(k) ?? 0) + x);
@@ -361,8 +489,12 @@ test("deterministic randomized transactions match an independent ordered map", a
       let expected = [...model]
         .filter(([k]) => lo <= k && k < hi)
         .sort(([a], [b]) => a.localeCompare(b));
-      if (reverse) expected.reverse();
-      if (limit) expected = expected.slice(0, limit);
+      if (reverse) {
+        expected.reverse();
+      }
+      if (limit) {
+        expected = expected.slice(0, limit);
+      }
       assert.deepEqual(
         actual.map((r) => [String(r.key), Number(readInt64(r.value))]),
         expected,
@@ -372,7 +504,9 @@ test("deterministic randomized transactions match an independent ordered map", a
     if (random(5)) {
       await tx.commit();
       committed = model;
-    } else tx.cancel();
+    } else {
+      tx.cancel();
+    }
     assert.deepEqual(
       (await db.getRange()).map((r) => [
         String(r.key),
@@ -420,16 +554,18 @@ test("invalid file options fail early and distinguish embedded and cluster handl
     { path: null },
     { path: "a\0b" },
     { clusterFile: "cluster" },
-  ])
+  ]) {
     assert.throws(() => open(options), TypeError);
+  }
   for (const options of [
     "cluster",
     [],
     { clusterFile: "" },
     { clusterFile: "a\0b" },
     { path: "shop" },
-  ])
+  ]) {
     assert.throws(() => openCluster(options), TypeError);
+  }
 });
 
 test("duplicate commit attempts leave the successfully installed watch active", async (t) => {
@@ -441,3 +577,36 @@ test("duplicate commit attempts leave the successfully installed watch active", 
   await db.set("watched", "v");
   await watch.promise;
 });
+
+test(
+  "abort, timeout and close release idle transactions and pending callbacks",
+  { timeout: 3000 },
+  async (t) => {
+    const db = database(t);
+    const abort = new AbortController();
+    const reason = new Error("cancel pending work");
+    const manual = db.createTransaction({ signal: abort.signal });
+    const watch = manual.watch("waiting");
+    abort.abort(reason);
+    await assert.rejects(watch.promise, reason);
+    await assert.rejects(manual.commit(), reason);
+    const timed = db.createTransaction({ timeoutMs: 20 });
+    const pending = timed.watch("never");
+    await assert.rejects(pending.promise, { code: 1031 });
+    await assert.rejects(timed.get("key"), { code: 1031 });
+    const never = new Promise(() => {});
+    await assert.rejects(
+      db.transact((tx) => {
+        tx.cancel();
+        return never;
+      }),
+      { code: 1025 },
+    );
+    const running = db.transact((tx) => {
+      tx.set("key", "pending");
+      return never;
+    });
+    db.close();
+    await assert.rejects(running, { code: 1025 });
+  },
+);

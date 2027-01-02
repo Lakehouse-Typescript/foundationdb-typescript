@@ -82,6 +82,7 @@ test("validates layers, move boundaries, missing parents and root operations", a
   await assert.rejects(directory.remove(db, []), DirectoryError);
   assert.throws(() => directory.open(db, []), DirectoryError);
   assert.throws(() => directory.open(db, [1]), TypeError);
+  assert.throws(() => directory.open(db, new Array(1)), TypeError);
   const newDir = await first.moveTo(db, ["b", "c"]);
   assert.deepEqual(newDir.prefix, first.prefix);
   assert.deepEqual(newDir.path, ["b", "c"]);
@@ -131,8 +132,9 @@ test("partition roots isolate child names and inner directory moves", async (t) 
     () => q.range(),
     () => q.unpack(Buffer.of(0)),
     () => q.subspace([1]),
-  ])
+  ]) {
     assert.throws(f, DirectoryError);
+  }
   assert.equal(await directory.exists(db, ["p", "c"]), false);
 });
 
@@ -151,4 +153,24 @@ test("honors the shared version record and rejects incompatible writers", async 
   newer.writeUInt32LE(2);
   await db.set(key, newer);
   await assert.rejects(directory.list(db), /version/);
+  await assert.rejects(directory.exists(db), /version/);
+});
+
+test("directory creation captures paths, layers, and prefixes before asynchronous work", async (t) => {
+  const db = database(t);
+  const layer = new DirectoryLayer({ allowManualPrefixes: true });
+  const options = { layer: Buffer.from("v1"), prefix: Buffer.from("data/") };
+  const path = ["one"];
+  const pending = layer.create(db, path, options);
+  options.layer.fill(0);
+  options.prefix.fill(0);
+  path[0] = "changed";
+  const dir = await pending;
+  assert.deepEqual(dir.path, ["one"]);
+  assert.equal(String(dir.prefix), "data/");
+  assert.equal(String(dir.layer), "v1");
+  assert.deepEqual(
+    (await layer.open(db, "one", { layer: "v1" })).prefix,
+    dir.prefix,
+  );
 });

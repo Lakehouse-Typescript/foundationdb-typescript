@@ -1,18 +1,9 @@
-import { randomInt } from "node:crypto";
-import {
-  bytes,
-  keyAfter,
-  keyBytes,
-  readInt64,
-  strinc,
-  type Bytes,
-} from "./bytes.js";
-import {
-  Database,
-  type ReadTransaction,
-  type Transaction,
-} from "./database.js";
-import { pack, Subspace } from "./tuple.js";
+import { bytes, keyBytes, type Bytes } from "./bytes.js";
+import { Database, type Transaction } from "./database.js";
+import { DirectoryError, Scope, startsWith } from "./directory-scope.js";
+import { Subspace } from "./tuple.js";
+
+export { DirectoryError };
 
 export type DirectoryPath = string | readonly string[];
 export interface DirectoryOptions {
@@ -30,135 +21,18 @@ export interface DirectoryLayerOptions {
 type Context = Database | Transaction;
 const PARTITION = Buffer.from("partition");
 const LAYER = Buffer.from("layer");
-const VERSION = Buffer.from("version");
-const HCA = Buffer.from("hca");
-const FORMAT = Buffer.alloc(12);
-FORMAT.writeUInt32LE(1);
-
-export class DirectoryError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "DirectoryError";
-  }
-}
-
 function pathOf(path: DirectoryPath, root = false): string[] {
-  const names =
-    typeof path === "string"
-      ? [path]
-      : Array.isArray(path)
-        ? [...path]
-        : undefined;
-  if (!names || names.some((x) => typeof x !== "string"))
+  if (typeof path !== "string" && !Array.isArray(path)) {
     throw new TypeError("Expected a directory name or an array of names");
-  if (!root && !names.length)
+  }
+  const names = typeof path === "string" ? [path] : [...path];
+  if (names.some((x) => typeof x !== "string")) {
+    throw new TypeError("Expected a directory name or an array of names");
+  }
+  if (!root && !names.length) {
     throw new DirectoryError("Operation requires a path below the root");
+  }
   return names;
-}
-
-function startsWith(data: Buffer, prefix: Buffer): boolean {
-  return prefix.equals(data.subarray(0, prefix.length));
-}
-function binary(value: unknown): Buffer {
-  if (!Buffer.isBuffer(value))
-    throw new DirectoryError("Invalid directory metadata");
-  return value;
-}
-
-class Scope {
-  readonly nodes: Subspace;
-  readonly root: Subspace;
-  constructor(
-    nodePrefix: Buffer,
-    readonly content: Buffer,
-    readonly manual: boolean,
-  ) {
-    if (!nodePrefix.length)
-      throw new DirectoryError("Expected a nonempty metadata prefix");
-    this.nodes = new Subspace([], nodePrefix);
-    this.root = this.nodes.subspace([nodePrefix]);
-  }
-  async check(tx: Transaction, write = false): Promise<void> {
-    const key = this.root.pack([VERSION]);
-    const version = await tx.get(key);
-    if (!version) {
-      if (write) tx.set(key, FORMAT);
-    } else if (
-      version.length !== 12 ||
-      version.readUInt32LE() > 1 ||
-      (write && version.readUInt32LE(4) > 0)
-    ) {
-      throw new DirectoryError("Incompatible directory layer version");
-    }
-  }
-  async available(reader: ReadTransaction, prefix: Buffer): Promise<boolean> {
-    const metadata = this.nodes.prefix;
-    if (
-      !prefix.length ||
-      startsWith(prefix, metadata) ||
-      startsWith(metadata, prefix)
-    )
-      return false;
-    const node = this.nodes.pack([prefix]);
-    const [previous] = await reader.getRange(
-      this.nodes.range().begin,
-      keyAfter(node),
-      { reverse: true, limit: 1 },
-    );
-    if (
-      previous &&
-      startsWith(prefix, binary(this.nodes.unpack(previous.key)[0]))
-    )
-      return false;
-    const next = await reader.getRange(
-      node,
-      this.nodes.pack([strinc(prefix)]),
-      { limit: 1 },
-    );
-    return !next.length;
-  }
-
-  async allocate(tx: Transaction): Promise<Buffer> {
-    const counters = this.root.subspace([HCA, 0]);
-    const recent = this.root.subspace([HCA, 1]);
-    const { begin, end } = counters.range();
-    const [last] = await tx.snapshot.getRange(begin, end, {
-      limit: 1,
-      reverse: true,
-    });
-    let start = last ? counters.unpack(last.key)[0] : 0;
-    if (typeof start !== "number" || !Number.isSafeInteger(start) || start < 0)
-      throw new DirectoryError("Invalid allocation window");
-    for (;;) {
-      const size = start < 255 ? 64 : start < 65535 ? 1024 : 8192;
-      const counter = counters.pack([start]);
-      tx.add(counter, 1);
-      const count = readInt64((await tx.snapshot.get(counter))!);
-      if (count * 2n < BigInt(size)) {
-        const first = randomInt(size);
-        for (let i = 0; i < size; i++) {
-          const candidate = start + ((first + i) % size);
-          const key = recent.pack([candidate]);
-          if (await tx.get(key)) continue;
-          tx.set(key, "");
-          const prefix = pack([candidate], this.content);
-          if (
-            (await tx.getPrefix(prefix, { limit: 1 })).length ||
-            !(await this.available(tx.snapshot, prefix))
-          ) {
-            throw new DirectoryError(
-              "Allocated prefix overlaps existing data or metadata",
-            );
-          }
-          return prefix;
-        }
-      }
-      start += size;
-      tx.clearRange(counters.prefix, counters.pack([start]));
-      tx.nextWriteNoWriteConflictRange();
-      tx.clearRange(recent.prefix, recent.pack([start]));
-    }
-  }
 }
 
 interface Node {
@@ -177,7 +51,9 @@ function run<T>(
   context: Context,
   body: (tx: Transaction) => Promise<T>,
 ): Promise<T> {
-  if (context instanceof Database) return context.transact(body);
+  if (context instanceof Database) {
+    return context.transact(body);
+  }
   // Multiple concurrent creations on a single transaction share one write set.
   // Serialize metadata lookups so siblings see parents allocated by earlier calls.
   const next = (tails.get(context) ?? Promise.resolve()).then(() =>
@@ -218,38 +94,62 @@ export class Directory extends Subspace {
     return this.#layer.equals(PARTITION);
   }
   override get prefix(): Buffer {
-    if (this.isPartition)
+    if (this.isPartition) {
       throw new DirectoryError(
         "Use a child directory for keys inside a partition",
       );
+    }
     return super.prefix;
+  }
+  #relative(path: DirectoryPath, self = false): string[] {
+    return [...this.path, ...pathOf(path, self)];
+  }
+  create(
+    context: Context,
+    path: DirectoryPath,
+    options?: CreateDirectoryOptions,
+  ): Promise<Directory> {
+    return this.#owner.create(context, this.#relative(path), options);
   }
   createOrOpen(
     context: Context,
     path: DirectoryPath,
     options?: DirectoryOptions,
   ): Promise<Directory> {
-    return this.#owner.createOrOpen(
-      context,
-      [...this.path, ...pathOf(path)],
-      options,
-    );
+    return this.#owner.createOrOpen(context, this.#relative(path), options);
   }
   open(
     context: Context,
     path: DirectoryPath,
     options?: DirectoryOptions,
   ): Promise<Directory> {
-    return this.#owner.open(context, [...this.path, ...pathOf(path)], options);
+    return this.#owner.open(context, this.#relative(path), options);
   }
-  list(context: Context): Promise<string[]> {
-    return this.#owner.list(context, this.path);
+  list(context: Context, path: DirectoryPath = []): Promise<string[]> {
+    return this.#owner.list(context, this.#relative(path, true));
+  }
+  exists(context: Context, path: DirectoryPath = []): Promise<boolean> {
+    return this.#owner.exists(context, this.#relative(path, true));
+  }
+  move(
+    context: Context,
+    source: DirectoryPath,
+    destination: DirectoryPath,
+  ): Promise<Directory> {
+    return this.#owner.move(
+      context,
+      this.#relative(source),
+      this.#relative(destination),
+    );
   }
   moveTo(context: Context, path: DirectoryPath): Promise<Directory> {
     return this.#owner.move(context, this.path, path);
   }
-  remove(context: Context): Promise<void> {
-    return this.#owner.remove(context, this.path);
+  remove(context: Context, path: DirectoryPath = []): Promise<void> {
+    return this.#owner.remove(context, this.#relative(path, true));
+  }
+  removeIfExists(context: Context, path: DirectoryPath = []): Promise<boolean> {
+    return this.#owner.removeIfExists(context, this.#relative(path, true));
   }
 }
 
@@ -282,24 +182,32 @@ export class DirectoryLayer {
           !prefix.length ||
           startsWith(prefix, scope.nodes.prefix) ||
           startsWith(scope.nodes.prefix, prefix)
-        )
+        ) {
           throw new DirectoryError("Invalid directory prefix");
+        }
         const value = await tx.get(scope.nodes.pack([prefix, LAYER]));
-        if (!value)
+        if (!value) {
           throw new DirectoryError("Directory layer metadata is missing");
+        }
         layer = value;
       } else {
-        if (!create) return undefined;
+        if (!create) {
+          return undefined;
+        }
         await scope.check(tx, true);
         if (last && create.prefix !== undefined) {
-          if (!scope.manual)
+          if (!scope.manual) {
             throw new DirectoryError(
               "Enable manual prefixes to choose a prefix",
             );
+          }
           prefix = keyBytes(create.prefix);
-          if (!(await scope.available(tx, prefix)))
+          if (!(await scope.available(tx, prefix))) {
             throw new DirectoryError("Directory prefix already in use");
-        } else prefix = await scope.allocate(tx);
+          }
+        } else {
+          prefix = await scope.allocate(tx);
+        }
         layer = last ? bytes(create.layer ?? "") : Buffer.alloc(0);
         tx.set(link, prefix);
         tx.set(scope.nodes.pack([prefix, LAYER]), layer);
@@ -315,7 +223,9 @@ export class DirectoryLayer {
         scope = partition(prefix);
         await scope.check(tx);
         parent = scope.root;
-      } else parent = found.node;
+      } else {
+        parent = found.node;
+      }
     }
     return found;
   }
@@ -327,20 +237,31 @@ export class DirectoryLayer {
     options: CreateDirectoryOptions,
   ): Promise<Directory> {
     const names = pathOf(path);
+    const captured: CreateDirectoryOptions = {};
+    if (options.layer !== undefined) {
+      captured.layer = bytes(options.layer);
+    }
+    if (mode === "create" && options.prefix !== undefined) {
+      captured.prefix = keyBytes(options.prefix);
+    }
     return run(context, async (tx) => {
-      if (mode === "create" && (await this.#walk(tx, names)))
+      if (mode === "create" && (await this.#walk(tx, names))) {
         throw new DirectoryError("Directory already exists");
+      }
       const node = await this.#walk(
         tx,
         names,
-        mode === "open" ? undefined : options,
+        mode === "open" ? undefined : captured,
       );
-      if (!node) throw new DirectoryError("Directory does not exist");
+      if (!node) {
+        throw new DirectoryError("Directory does not exist");
+      }
       if (
-        options.layer !== undefined &&
-        !node.layer.equals(bytes(options.layer))
-      )
+        captured.layer !== undefined &&
+        !node.layer.equals(bytes(captured.layer))
+      ) {
         throw new DirectoryError("Directory layer mismatch");
+      }
       return Directory.fromNode(this, names, node);
     });
   }
@@ -367,10 +288,13 @@ export class DirectoryLayer {
   }
   exists(context: Context, path: DirectoryPath = []): Promise<boolean> {
     const names = pathOf(path, true);
-    return run(
-      context,
-      async (tx) => !names.length || !!(await this.#walk(tx, names)),
-    );
+    return run(context, async (tx) => {
+      if (names.length) {
+        return !!(await this.#walk(tx, names));
+      }
+      await this.#scope.check(tx);
+      return true;
+    });
   }
 
   async #parent(
@@ -382,8 +306,12 @@ export class DirectoryLayer {
       return { scope: this.#scope, node: this.#scope.root };
     }
     const node = await this.#walk(tx, path);
-    if (!node) throw new DirectoryError("Directory does not exist");
-    if (!node.layer.equals(PARTITION)) return node;
+    if (!node) {
+      throw new DirectoryError("Directory does not exist");
+    }
+    if (!node.layer.equals(PARTITION)) {
+      return node;
+    }
     const scope = partition(node.prefix);
     await scope.check(tx);
     return { scope, node: scope.root };
@@ -397,8 +325,9 @@ export class DirectoryLayer {
       const { begin, end } = subdirs.range();
       return (await tx.getRange(begin, end)).map((row) => {
         const name = subdirs.unpack(row.key)[0];
-        if (typeof name !== "string")
+        if (typeof name !== "string") {
           throw new DirectoryError("Invalid directory name");
+        }
         return name;
       });
     });
@@ -411,17 +340,22 @@ export class DirectoryLayer {
   ): Promise<Directory> {
     const from = pathOf(source),
       to = pathOf(destination);
-    if (from.every((part, i) => part === to[i]))
+    if (from.every((part, i) => part === to[i])) {
       throw new DirectoryError("Destination lies inside source");
+    }
     return run(context, async (tx) => {
       const node = await this.#walk(tx, from);
-      if (!node) throw new DirectoryError("Source directory does not exist");
+      if (!node) {
+        throw new DirectoryError("Source directory does not exist");
+      }
       const parent = await this.#parent(tx, to.slice(0, -1));
-      if (!parent.scope.nodes.prefix.equals(node.scope.nodes.prefix))
+      if (!parent.scope.nodes.prefix.equals(node.scope.nodes.prefix)) {
         throw new DirectoryError("Move must stay within one partition");
+      }
       const link = parent.node.pack([0, to[to.length - 1]!]);
-      if (await tx.get(link))
+      if (await tx.get(link)) {
         throw new DirectoryError("Destination directory already exists");
+      }
       await node.scope.check(tx, true);
       tx.set(link, node.prefix);
       tx.clear(node.link);
@@ -438,7 +372,9 @@ export class DirectoryLayer {
     return run(context, async (tx) => {
       const node = await this.#walk(tx, names);
       if (!node) {
-        if (required) throw new DirectoryError("Directory does not exist");
+        if (required) {
+          throw new DirectoryError("Directory does not exist");
+        }
         return false;
       }
       await node.scope.check(tx, true);
@@ -452,13 +388,15 @@ export class DirectoryLayer {
           seen.has(id) ||
           startsWith(prefix, node.scope.nodes.prefix) ||
           startsWith(node.scope.nodes.prefix, prefix)
-        )
+        ) {
           throw new DirectoryError("Invalid directory tree");
+        }
         seen.add(id);
         const subspace = node.scope.nodes.subspace([prefix]);
         const children = subspace.range([0]);
-        for (const child of await tx.getRange(children.begin, children.end))
+        for (const child of await tx.getRange(children.begin, children.end)) {
           pending.push(child.value);
+        }
         tx.clearPrefix(prefix);
         const metadata = subspace.range();
         tx.clearRange(metadata.begin, metadata.end);
